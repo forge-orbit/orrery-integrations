@@ -30,6 +30,7 @@ const FORBIDDEN_MARKERS = [
   "PRIVATE_TOOL_RESPONSE_MARKER",
   "PRIVATE_PROMPT_MARKER",
   "PRIVATE_ANSWER_MARKER",
+  "PRIVATE_SUMMARY_MARKER",
   "/home/private/transcript.jsonl",
 ];
 
@@ -58,6 +59,30 @@ const INTEGRATIONS = [
       UserPromptSubmit: "run_heartbeat",
       SubagentStart: "child_started",
       SubagentStop: "child_ended",
+    },
+  },
+  {
+    // Devin keeps `hooks.json` at the plugin root and declares the event map at
+    // the top level of the file, with no `hooks` wrapper key.
+    id: "devin",
+    rootVariable: "${PLUGIN_ROOT}",
+    hooksPath: "hooks.json",
+    events: {
+      SessionStart: "run_started",
+      SessionEnd: "run_ended",
+      UserPromptSubmit: "run_heartbeat",
+      PreToolUse: "run_heartbeat",
+      PostToolUse: "run_heartbeat",
+      Stop: "run_heartbeat",
+      PostCompaction: "run_heartbeat",
+    },
+    // Devin sends no model and no application version on any lifecycle payload,
+    // so both must be reported as null even when the stdin carries look-alikes.
+    assertReport: (sent) => {
+      assert.equal(sent.model, null, "Devin reports no model");
+      assert.equal(sent.harnessVersion, null, "Devin reports no harness version");
+      assert.ok(!("agentId" in sent), "Devin exposes no subagent attribution");
+      assert.ok(!("agentType" in sent), "Devin exposes no subagent attribution");
     },
   },
 ];
@@ -103,12 +128,16 @@ function tokenize(command) {
   return tokens;
 }
 
-/** Every declared hook command in a Bridge Integration's real hooks.json. */
+/** Every declared hook command in a Bridge Integration's real hooks config. */
 async function declaredHooks(integration) {
   const root = harnessRoot(integration.id);
-  const config = JSON.parse(await readFile(join(root, "hooks", "hooks.json"), "utf8"));
+  const hooksPath = integration.hooksPath ?? "hooks/hooks.json";
+  const config = JSON.parse(await readFile(join(root, hooksPath), "utf8"));
+  // Devin declares the event map at the top level of a plugin-root `hooks.json`;
+  // Claude Code and Codex nest the same map under a `hooks` key.
+  const events = config.hooks ?? config;
   const declared = [];
-  for (const [event, groups] of Object.entries(config.hooks)) {
+  for (const [event, groups] of Object.entries(events)) {
     for (const group of groups) {
       for (const hook of group.hooks) {
         assert.equal(hook.type, "command", `${integration.id} ${event} must be a command hook`);
@@ -198,6 +227,7 @@ function hookPayload(event, extra = {}) {
     tool_response: { content: "PRIVATE_TOOL_RESPONSE_MARKER" },
     prompt: "PRIVATE_PROMPT_MARKER",
     last_assistant_message: "PRIVATE_ANSWER_MARKER",
+    summary: "PRIVATE_SUMMARY_MARKER",
     ...extra,
   });
 }
@@ -262,6 +292,7 @@ for (const integration of INTEGRATIONS) {
         assert.equal(sent.event, integration.events[hook.event], hook.event);
         assert.deepEqual(sent.runKey, { harness: integration.id, nativeSessionId: SESSION });
         assert.ok(!Number.isNaN(Date.parse(sent.at)));
+        integration.assertReport?.(sent, hook.event);
       }
     });
 

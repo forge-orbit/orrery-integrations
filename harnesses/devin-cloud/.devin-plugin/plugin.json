@@ -1,0 +1,15 @@
+{
+  "name": "orrery-cloud",
+  "version": "0.1.2",
+  "description": "Connect Devin Cloud sessions to Orrery: remote Streamable HTTP /mcp project tools and an Orrery run check-in workflow skill.",
+  "author": {
+    "name": "Forge Orbit",
+    "url": "https://github.com/forge-orbit"
+  },
+  "homepage": "https://github.com/forge-orbit/orrery",
+  "repository": "https://github.com/forge-orbit/orrery-integrations",
+  "license": "MIT",
+  "keywords": ["orrery", "mcp", "project-management", "runs"],
+  "logo": "assets/logo.svg",
+  "platforms": ["cloud"]
+}

@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 const credential = "integration-test-agent-key";
 const diskCredential = "integration-test-disk-key";
-const BRIDGE_INTEGRATIONS = ["claude-code", "codex"];
+const BRIDGE_INTEGRATIONS = ["claude-code", "codex", "devin"];
 /** Variables a harness always passes through, independent of `env_vars`. */
 const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 
