@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 const credential = "integration-test-agent-key";
 const diskCredential = "integration-test-disk-key";
 const BRIDGE_INTEGRATIONS = ["claude-code", "codex"];
+/** Variables a harness always passes through, independent of `env_vars`. */
+const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 
 function harnessRoot(harness) {
   return fileURLToPath(new URL(`../harnesses/${harness}/`, import.meta.url));
@@ -60,14 +62,42 @@ async function startOrrery(t, handler) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
+/**
+ * The child environment a harness would actually hand the bridge.
+ *
+ * When `.mcp.json` declares `env_vars`, the harness forwards only those names,
+ * so this reproduces that allowlist: a variable the manifest forgets is dropped
+ * here and the corresponding test fails, which is how Seam 1 catches an
+ * incomplete allowlist.
+ */
+function childEnv(config, env) {
+  if (!Array.isArray(config.env_vars)) return { PATH: process.env.PATH, ...env };
+  // Only the safe baseline is inherited from this process; every other variable
+  // must be supplied by the test, so a developer's own ORRERY_* exports and a
+  // real ~/.config/orrery/config.json can never satisfy a test by accident.
+  const resolved = { ...env };
+  for (const name of SAFE_BASELINE_ENV_VARS) {
+    if (resolved[name] === undefined && process.env[name] !== undefined) {
+      resolved[name] = process.env[name];
+    }
+  }
+  const allowed = new Set([...SAFE_BASELINE_ENV_VARS, ...config.env_vars]);
+  const filtered = {};
+  for (const name of allowed) {
+    if (resolved[name] !== undefined) filtered[name] = resolved[name];
+  }
+  return filtered;
+}
+
 /** Spawn the packaged MCP command exactly as the harness manifest declares it. */
 async function spawnBridge(t, harness, env) {
   const root = harnessRoot(harness);
   const config = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")).mcpServers.orrery;
   const args = config.args.map((arg) => expandPathVariables(arg, root.replace(/\/$/, "")));
+  const childEnvVars = childEnv(config, env);
   const child = spawn(config.command, args, {
     cwd: join(root, config.cwd ?? "."),
-    env: { PATH: process.env.PATH, ...env },
+    env: childEnvVars,
     stdio: ["pipe", "pipe", "inherit"],
   });
   t.after(() => child.kill());
@@ -82,7 +112,7 @@ async function spawnBridge(t, harness, env) {
     assert.equal(result.id, currentId);
     return result;
   };
-  return { call, child };
+  return { call, child, env: childEnvVars };
 }
 
 /** A temporary config directory with a config.json and a separate key file. */
@@ -99,6 +129,21 @@ async function configFixture(t, baseUrl, subpath = "") {
     apiKeyFile: "keys/agent.key",
   }));
   return { dir, configFile, keyFile };
+}
+
+/** A config.json discoverable through `$XDG_CONFIG_HOME/orrery/config.json`. */
+async function xdgConfigFixture(t, baseUrl) {
+  const dir = await mkdtemp(join(tmpdir(), "orrery-mcp-xdg-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configDir = join(dir, "orrery");
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, "agent.key"), `${diskCredential}\n`, { mode: 0o600 });
+  await writeFile(join(configDir, "config.json"), JSON.stringify({
+    version: 1,
+    url: baseUrl,
+    apiKeyFile: "agent.key",
+  }));
+  return { xdgConfigHome: dir };
 }
 
 const noopHandler = (rpc) => {
@@ -203,11 +248,18 @@ for (const harness of BRIDGE_INTEGRATIONS) {
     { timeout: 10_000 }, async (t) => {
       const { baseUrl, requests } = await startOrrery(t, noopHandler);
       const { configFile } = await configFixture(t, baseUrl);
+      // A readable env key file: the env source is still incomplete without a URL.
+      const dir = await mkdtemp(join(tmpdir(), "orrery-mcp-partial-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const envKeyFile = join(dir, "env.agent.key");
+      await writeFile(envKeyFile, `${credential}\n`, { mode: 0o600 });
 
       for (const env of [
         { ORRERY_URL: baseUrl },
         { ORRERY_API_KEY: credential },
         { ORRERY_AGENT_KEY: credential },
+        { ORRERY_API_KEY_FILE: envKeyFile },
+        { ORRERY_AGENT_KEY_FILE: envKeyFile },
       ]) {
         const { call } = await spawnBridge(t, harness, { ...env, ORRERY_CONFIG_FILE: configFile });
         const response = await call("initialize");
@@ -215,6 +267,65 @@ for (const harness of BRIDGE_INTEGRATIONS) {
         assert.match(response.error?.message ?? "", /Set ORRERY_(URL|API_KEY)/);
       }
       assert.equal(requests.length, 0, "no credential may reach Orrery from a mixed source");
+    });
+
+  test(`${harness} packaged transport names an invalid ORRERY_URL instead of asking for one`,
+    { timeout: 10_000 }, async (t) => {
+      const { baseUrl, requests } = await startOrrery(t, noopHandler);
+      const { configFile } = await configFixture(t, baseUrl);
+
+      for (const url of [
+        "ftp://orrery.example.com",
+        "https://user:pass@orrery.example.com",
+        "https://orrery.example.com?token=1",
+        "https://orrery.example.com#fragment",
+      ]) {
+        const { call } = await spawnBridge(t, harness, {
+          ORRERY_URL: url,
+          ORRERY_API_KEY: credential,
+          ORRERY_CONFIG_FILE: configFile,
+        });
+        const response = await call("initialize");
+        assert.equal(
+          response.error?.message,
+          "ORRERY_URL must be an HTTP or HTTPS base URL.",
+          url,
+        );
+      }
+      assert.equal(requests.length, 0, "an invalid URL must never be contacted");
+    });
+
+  test(`${harness} packaged transport reports an empty env key file instead of borrowing config.json`,
+    { timeout: 10_000 }, async (t) => {
+      const { baseUrl, requests } = await startOrrery(t, noopHandler);
+      const { configFile } = await configFixture(t, baseUrl);
+      const dir = await mkdtemp(join(tmpdir(), "orrery-mcp-emptykey-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const emptyKeyFile = join(dir, "empty.agent.key");
+      await writeFile(emptyKeyFile, "   \n", { mode: 0o600 });
+
+      for (const name of ["ORRERY_API_KEY_FILE", "ORRERY_AGENT_KEY_FILE"]) {
+        const { call } = await spawnBridge(t, harness, {
+          ORRERY_URL: baseUrl,
+          [name]: emptyKeyFile,
+          ORRERY_CONFIG_FILE: configFile,
+        });
+        const response = await call("initialize");
+        assert.match(response.error?.message ?? "", /is empty/, name);
+      }
+      assert.equal(requests.length, 0, "an empty env key file must never borrow the config file");
+    });
+
+  test(`${harness} packaged transport discovers config.json through XDG_CONFIG_HOME`,
+    { timeout: 10_000 }, async (t) => {
+      const { baseUrl, requests } = await startOrrery(t, noopHandler);
+      const { xdgConfigHome } = await xdgConfigFixture(t, baseUrl);
+
+      // Only XDG_CONFIG_HOME is set: this fails if the manifest allowlist drops it.
+      const { call } = await spawnBridge(t, harness, { XDG_CONFIG_HOME: xdgConfigHome });
+
+      assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+      assert.equal(requests.at(0).headers.authorization, `Bearer ${diskCredential}`);
     });
 
   test(`${harness} packaged transport reports an actionable error when unconfigured`,
@@ -323,14 +434,39 @@ test("the installed wait tool renews only the matching claim and returns the inb
     assert.equal(result.result.structuredContent.question.answer, "green");
   });
 
+test("the Codex manifest allowlist is enforced, so unlisted variables never reach the bridge",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl } = await startOrrery(t, noopHandler);
+    const { call, env } = await spawnBridge(t, "codex", {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY: credential,
+      ORRERY_NOT_ON_THE_ALLOWLIST: "sneaky",
+    });
+    assert.equal(env.ORRERY_URL, baseUrl);
+    assert.equal(env.ORRERY_API_KEY, credential);
+    assert.equal(env.ORRERY_NOT_ON_THE_ALLOWLIST, undefined);
+    assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+  });
+
 test("a fresh lease is left alone, so the wait tool does not renew unnecessarily",
   { timeout: 10_000 }, async (t) => {
     const calls = [];
+    let polls = 0;
     const { baseUrl } = await startOrrery(t, (rpc) => {
       const { name } = rpc.params;
       calls.push(name);
       if (name === "list_issue_questions") {
-        return { structuredContent: { questions: [{ id: "question", runId: "run", status: "answered", answer: "done" }] } };
+        polls += 1;
+        return {
+          structuredContent: {
+            questions: [{
+              id: "question",
+              runId: "run",
+              status: polls === 1 ? "open" : "answered",
+              answer: polls === 1 ? null : "done",
+            }],
+          },
+        };
       }
       return {
         structuredContent: {
@@ -349,6 +485,6 @@ test("a fresh lease is left alone, so the wait tool does not renew unnecessarily
       name: "orrery_wait_for_input",
       arguments: { issueId: "issue", questionId: "question", runId: "run", sessionId: "session" },
     });
-    assert.deepEqual(calls, ["list_issue_questions"]);
+    assert.deepEqual(calls, ["list_issue_questions", "resume_work_session", "list_issue_questions"]);
     assert.equal(result.result.structuredContent.question.answer, "done");
   });

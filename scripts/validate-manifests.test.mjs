@@ -22,7 +22,7 @@ function readText(relPath) {
   return readFileSync(full, "utf8");
 }
 
-function assertHookCommands(source, entrySource, rootVariable) {
+function assertHookCommands(entrySource, rootVariable) {
   const hooks = readJson(`${entrySource}/hooks/hooks.json`);
   assert.ok(hooks.hooks && Object.keys(hooks.hooks).length > 0, "expected hooks entries");
   for (const [eventName, groups] of Object.entries(hooks.hooks)) {
@@ -62,7 +62,7 @@ test("Claude Code marketplace and plugin manifests are valid and consistent", ()
     const mcp = readJson(`${entry.source}/.mcp.json`);
     assert.ok(mcp.mcpServers && mcp.mcpServers.orrery, "expected mcpServers.orrery");
 
-    assertHookCommands(marketplace, entry.source, "${CLAUDE_PLUGIN_ROOT}");
+    assertHookCommands(entry.source, "${CLAUDE_PLUGIN_ROOT}");
   }
 });
 
@@ -93,6 +93,8 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
       "ORRERY_AGENT_KEY",
       "ORRERY_AGENT_KEY_FILE",
       "ORRERY_CONFIG_FILE",
+      "XDG_CONFIG_HOME",
+      "APPDATA",
     ]) {
       assert.ok(
         mcp.mcpServers.orrery.env_vars?.includes(name),
@@ -100,7 +102,7 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
       );
     }
 
-    assertHookCommands(marketplace, entry.source.path, "${PLUGIN_ROOT}");
+    assertHookCommands(entry.source.path, "${PLUGIN_ROOT}");
   }
 });
 

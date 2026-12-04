@@ -17,12 +17,10 @@ import {
   HOOK_SCHEMA,
   hookEndpoint,
   postReport as postHookReport,
-  readKey as readEnvKey,
-  readStdin,
   redact,
   runHook,
+  trimmed,
 } from "./hook-runtime.mjs";
-import { trimmed } from "./credentials.mjs";
 
 export const SCHEMA = HOOK_SCHEMA;
 export const HARNESS = "codex";
@@ -54,49 +52,37 @@ export function mapEvent(hook) {
   return EVENT_MAP[name] ?? null;
 }
 
-function trimmedString(value) {
-  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-}
-
-// Absent or blank metadata becomes null; the server stores null and the UI shows `unknown`.
-// Never synthesise a model from a display name or from another run.
-function nullableField(value) {
-  return trimmedString(value);
-}
-
 /**
  * Build the exact REST body for one Codex hook event. Returns null when there is no run
  * identity to correlate (the contract requires a runKey), so such events are dropped rather
  * than collapsed into a shared "unknown" run.
+ *
+ * Absent or blank metadata becomes null; the server stores null and the UI shows `unknown`.
+ * Never synthesise a model from a display name or from another run.
  */
 export function buildReport(hook, options = {}) {
   const event = mapEvent(hook);
   if (event === null) return null;
-  const nativeSessionId = trimmedString(hook?.session_id);
+  const nativeSessionId = trimmed(hook?.session_id);
   if (nativeSessionId === null) return null;
 
   const report = {
     schema: SCHEMA,
     event,
     runKey: { harness: HARNESS, nativeSessionId },
-    model: nullableField(hook?.model),
-    harnessVersion: nullableField(options.harnessVersion),
+    model: trimmed(hook?.model),
+    harnessVersion: trimmed(options.harnessVersion),
     at: options.at ?? new Date().toISOString(),
   };
 
   if (event === "child_started" || event === "child_ended") {
-    report.agentId = nullableField(hook?.agent_id);
-    report.agentType = nullableField(hook?.agent_type);
+    report.agentId = trimmed(hook?.agent_id);
+    report.agentType = trimmed(hook?.agent_type);
   }
   return report;
 }
 
 export { redact };
-
-/** The API key comes from the process environment, never from the payload. */
-export function readKey() {
-  return readEnvKey(process.env);
-}
 
 /** The `/api/runs/hook` endpoint for a base URL, preserving reverse-proxy subpaths. */
 export function endpoint(base) {
@@ -110,8 +96,6 @@ export function endpoint(base) {
 export function postReport(report, options = {}) {
   return postHookReport(report, { defaultTimeoutMs: 3000, ...options });
 }
-
-export { readStdin };
 
 /** Entry point. Always resolves, always exits 0, and writes only the configured stdout mode. */
 export function main() {

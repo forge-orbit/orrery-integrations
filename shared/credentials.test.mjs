@@ -59,9 +59,20 @@ test("POSIX discovery prefers XDG_CONFIG_HOME and falls back to ~/.config", () =
   assert.equal(configFilePath({}, POSIX), null);
 });
 
-test("Windows discovery uses %APPDATA% and ignores POSIX locations", () => {
+test("XDG_CONFIG_HOME outranks %APPDATA% on Windows, per ADR 0001 precedence", () => {
   assert.equal(
-    configFilePath({ APPDATA: "C:\\Users\\dev\\AppData\\Roaming", HOME: "/home/dev", XDG_CONFIG_HOME: "/xdg" }, WINDOWS),
+    configFilePath({
+      XDG_CONFIG_HOME: "C:\\xdg",
+      APPDATA: "C:\\Users\\dev\\AppData\\Roaming",
+      USERPROFILE: "C:\\Users\\dev",
+    }, WINDOWS),
+    "C:\\xdg\\orrery\\config.json",
+  );
+});
+
+test("Windows discovery falls back to %APPDATA% and ignores the POSIX home layout", () => {
+  assert.equal(
+    configFilePath({ APPDATA: "C:\\Users\\dev\\AppData\\Roaming", HOME: "/home/dev" }, WINDOWS),
     "C:\\Users\\dev\\AppData\\Roaming\\orrery\\config.json",
   );
   assert.equal(
@@ -257,6 +268,68 @@ test("the env-incomplete message names the missing variable and the config-file 
       return true;
     },
   );
+});
+
+test("a non-empty but unusable ORRERY_URL is named as invalid, not as missing", async () => {
+  const configPath = "/etc/orrery/config.json";
+  const files = memoryFiles({
+    [configPath]: JSON.stringify({ version: 1, url: "https://disk.example.com", apiKeyFile: "agent.key" }),
+    "/etc/orrery/agent.key": "disk-key",
+  });
+  for (const url of [
+    "ftp://orrery.example.com",
+    "file:///etc/passwd",
+    "orrery.example.com",
+    "https://user:pass@orrery.example.com",
+    "https://orrery.example.com?token=1",
+    "https://orrery.example.com#fragment",
+  ]) {
+    const readPaths = [];
+    const readFile = async (path) => {
+      readPaths.push(path);
+      return files(path);
+    };
+    await assert.rejects(
+      () => resolveCredentials({
+        env: { ORRERY_URL: url, ORRERY_API_KEY: "env-key", ORRERY_CONFIG_FILE: configPath },
+        platform: POSIX,
+        readFile,
+      }),
+      (error) => {
+        assert.equal(error.code, "env-invalid-url", url);
+        assert.equal(error.message, "ORRERY_URL must be an HTTP or HTTPS base URL.");
+        return true;
+      },
+      url,
+    );
+    assert.deepEqual(readPaths, [], `${url} must not read the config file or its key`);
+  }
+});
+
+test("an empty env key file is an error, not a reason to borrow the config file", async () => {
+  const configPath = "/etc/orrery/config.json";
+  for (const name of ["ORRERY_API_KEY_FILE", "ORRERY_AGENT_KEY_FILE"]) {
+    const readPaths = [];
+    const readFile = async (path) => {
+      readPaths.push(path);
+      if (path === "/keys/empty.key") return "   \n";
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    };
+    await assert.rejects(
+      () => resolveCredentials({
+        env: { ORRERY_URL: "https://env.example.com", [name]: "/keys/empty.key", ORRERY_CONFIG_FILE: configPath },
+        platform: POSIX,
+        readFile,
+      }),
+      (error) => {
+        assert.equal(error.code, "key-unreadable", name);
+        assert.match(error.message, /\/keys\/empty\.key is empty/);
+        return true;
+      },
+      name,
+    );
+    assert.deepEqual(readPaths, ["/keys/empty.key"], `${name} must not read the config file`);
+  }
 });
 
 test("with no env variables the config file is the only Credential Source", async () => {

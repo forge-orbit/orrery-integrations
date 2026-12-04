@@ -19,6 +19,8 @@ import {
   withPath,
 } from "./credentials.mjs";
 
+export { trimmed };
+
 export const HOOK_SCHEMA = "orrery.run.hook.v1";
 export const HOOK_PATH = "/api/runs/hook";
 export const MAX_STDIN_BYTES = 1024 * 1024;
@@ -39,7 +41,7 @@ export const STDOUT_MODES = Object.freeze({
 /** Parse `--stdout=<mode>` from argv. Unknown modes fall back to `none`. */
 export function parseStdoutMode(argv = []) {
   for (const arg of argv) {
-    const match = /^--(?:stdout|stdout-mode)=(.+)$/.exec(String(arg));
+    const match = /^--stdout=(.+)$/.exec(String(arg));
     if (match === null) continue;
     const mode = match[1].trim();
     return Object.hasOwn(STDOUT_MODES, mode) ? mode : "none";
@@ -66,7 +68,11 @@ export function redact(text) {
     .replace(/(Authorization\s*[:=]\s*)"[^"]*"/gi, '$1"<redacted>"');
 }
 
-/** Read stdin as UTF-8, bounded so a runaway harness payload cannot exhaust memory. */
+/**
+ * Read stdin as UTF-8, capped strictly at `limit` bytes so a runaway harness
+ * payload cannot exhaust memory. The cap is enforced on the byte total, so an
+ * oversized chunk is truncated to the bytes that still fit.
+ */
 export function readStdin(limit = MAX_STDIN_BYTES) {
   return new Promise((done) => {
     if (process.stdin.isTTY) {
@@ -74,10 +80,19 @@ export function readStdin(limit = MAX_STDIN_BYTES) {
       return;
     }
     let data = "";
+    let bytes = 0;
     const finish = () => done(data);
     process.stdin.setEncoding("utf8");
     process.stdin.on("data", (chunk) => {
-      if (Buffer.byteLength(data) < limit) data += chunk;
+      if (bytes >= limit) return;
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (bytes + chunkBytes <= limit) {
+        data += chunk;
+        bytes += chunkBytes;
+        return;
+      }
+      data += Buffer.from(chunk, "utf8").subarray(0, limit - bytes).toString("utf8");
+      bytes = limit;
     });
     process.stdin.on("end", finish);
     process.stdin.on("error", finish);
@@ -114,27 +129,36 @@ function timeoutMs(env, fallback) {
 }
 
 /**
+ * POST one report and drain the response. Redirects are refused so a key is
+ * never replayed to another origin. Resolves true only on a 2xx; throws on
+ * transport failure so each caller decides how to report it.
+ */
+async function sendReport(url, key, report, { fetchImpl, timeout }) {
+  const response = await fetchImpl(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify(report),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeout),
+  });
+  await response.text?.();
+  return response.ok === true;
+}
+
+/**
  * POST one already-built report with explicit credentials. Returns true only on
- * a 2xx. Redirects are refused so a key is never replayed to another origin.
+ * a 2xx. Every failure is swallowed.
  */
 export async function postReport(report, options = {}) {
   const env = options.env ?? process.env;
   const url = hookEndpoint(options.baseUrl ?? env.ORRERY_URL);
   const key = options.key ?? (await readKey(env, options.platform ?? process.platform));
   if (url === null || key === null) return false;
-  const fetchImpl = options.fetchImpl ?? fetch;
   try {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify(report),
-      redirect: "error",
-      signal: AbortSignal.timeout(
-        options.timeoutMs ?? timeoutMs(env, options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS),
-      ),
+    return await sendReport(url, key, report, {
+      fetchImpl: options.fetchImpl ?? fetch,
+      timeout: options.timeoutMs ?? timeoutMs(env, options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS),
     });
-    await response.text?.();
-    return response.ok === true;
   } catch {
     return false;
   }
@@ -158,15 +182,10 @@ function debug(env, line) {
 async function deliver(report, { env, platform, fetchImpl, defaultTimeoutMs }) {
   try {
     const { url, key } = await resolveCredentials({ env, platform });
-    const response = await fetchImpl(withPath(url, HOOK_PATH), {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify(report),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs(env, defaultTimeoutMs)),
+    return await sendReport(withPath(url, HOOK_PATH), key, report, {
+      fetchImpl,
+      timeout: timeoutMs(env, defaultTimeoutMs),
     });
-    await response.text?.();
-    return response.ok === true;
   } catch (error) {
     debug(env, `orrery hook: ${error instanceof CredentialError ? error.code : "delivery failed"}`);
     return false;

@@ -80,12 +80,12 @@ export function configFilePath(env, platform) {
   const explicit = expandTilde(env.ORRERY_CONFIG_FILE, env, platform);
   if (explicit !== null) return explicit;
   const path = paths(platform);
+  const xdg = expandTilde(env.XDG_CONFIG_HOME, env, platform);
+  if (xdg !== null) return path.join(xdg, "orrery", "config.json");
   if (platform === "win32") {
     const appData = trimmed(env.APPDATA);
     return appData === null ? null : path.join(appData, "orrery", "config.json");
   }
-  const xdg = expandTilde(env.XDG_CONFIG_HOME, env, platform);
-  if (xdg !== null) return path.join(xdg, "orrery", "config.json");
   const home = homeDirectory(env, platform);
   return home === null ? null : path.join(home, ".config", "orrery", "config.json");
 }
@@ -157,21 +157,44 @@ export function usesEnvCredentialSource(env) {
   return CREDENTIAL_ENV_VARS.some((name) => trimmed(env[name]) !== null);
 }
 
-/** The env-only key, or null. Never falls back to the config file. */
-export async function readEnvKey(env, platform = process.platform, readFile = readFilePromise) {
-  const inline = trimmed(env.ORRERY_API_KEY) ?? trimmed(env.ORRERY_AGENT_KEY);
-  if (inline !== null) return inline;
-  const file = expandTilde(
+/** The env-only key file path, or null when neither variable names one. */
+function envKeyFilePath(env, platform) {
+  return expandTilde(
     trimmed(env.ORRERY_API_KEY_FILE) ?? trimmed(env.ORRERY_AGENT_KEY_FILE),
     env,
     platform,
   );
+}
+
+/**
+ * The env-only key. Never falls back to the config file.
+ *
+ * With `strict`, a configured key file that cannot be read or is empty raises
+ * `key-unreadable`, matching how a `config.json` key file is treated. Without
+ * it, every failure is null, for callers that only need a best-effort answer.
+ */
+async function loadEnvKey(env, platform, readFile, { strict }) {
+  const inline = trimmed(env.ORRERY_API_KEY) ?? trimmed(env.ORRERY_AGENT_KEY);
+  if (inline !== null) return inline;
+  const file = envKeyFilePath(env, platform);
   if (file === null) return null;
+  let text;
   try {
-    return trimmed(await readFile(file, "utf8"));
+    text = await readFile(file, "utf8");
   } catch {
+    if (strict) throw new CredentialError("key-unreadable", `Could not read the Orrery key file ${file}.`);
     return null;
   }
+  const key = trimmed(text);
+  if (key === null && strict) {
+    throw new CredentialError("key-unreadable", `The Orrery key file ${file} is empty.`);
+  }
+  return key;
+}
+
+/** The env-only key, or null. Never falls back to the config file. */
+export async function readEnvKey(env, platform = process.platform, readFile = readFilePromise) {
+  return loadEnvKey(env, platform, readFile, { strict: false });
 }
 
 function unconfiguredMessage(configPath) {
@@ -195,22 +218,12 @@ export async function resolveCredentials(options = {}) {
   const configPath = configFilePath(env, platform);
 
   if (usesEnvCredentialSource(env)) {
-    const url = parseBaseUrl(env.ORRERY_URL);
-    let key = trimmed(env.ORRERY_API_KEY) ?? trimmed(env.ORRERY_AGENT_KEY);
-    if (key === null) {
-      const file = expandTilde(
-        trimmed(env.ORRERY_API_KEY_FILE) ?? trimmed(env.ORRERY_AGENT_KEY_FILE),
-        env,
-        platform,
-      );
-      if (file !== null) {
-        try {
-          key = trimmed(await readFile(file, "utf8"));
-        } catch {
-          throw new CredentialError("key-unreadable", `Could not read the Orrery key file ${file}.`);
-        }
-      }
+    const rawUrl = trimmed(env.ORRERY_URL);
+    const url = parseBaseUrl(rawUrl);
+    if (rawUrl !== null && url === null) {
+      throw new CredentialError("env-invalid-url", "ORRERY_URL must be an HTTP or HTTPS base URL.");
     }
+    const key = await loadEnvKey(env, platform, readFile, { strict: true });
     if (url === null || key === null) {
       const missing = url === null && key === null
         ? "Set ORRERY_URL and ORRERY_API_KEY (or ORRERY_API_KEY_FILE) for Orrery."

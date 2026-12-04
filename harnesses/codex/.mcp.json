@@ -10,7 +10,9 @@
         "ORRERY_API_KEY_FILE",
         "ORRERY_AGENT_KEY",
         "ORRERY_AGENT_KEY_FILE",
-        "ORRERY_CONFIG_FILE"
+        "ORRERY_CONFIG_FILE",
+        "XDG_CONFIG_HOME",
+        "APPDATA"
       ]
     }
   }

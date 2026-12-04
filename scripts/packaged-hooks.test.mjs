@@ -2,7 +2,7 @@
 //
 // Reads each Bridge Integration's real `hooks/hooks.json`, expands its own
 // path variable, and spawns the real command in a workspace working directory
-// (never the plugin root) against a loopback mock Orrery server.
+// (never the Integration root) against a loopback mock Orrery server.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -125,8 +125,8 @@ async function declaredHooks(integration) {
 
 /** The stdout mode a manifest command declares, or `none` when it declares none. */
 function declaredStdoutMode(argv) {
-  const flag = argv.find((token) => token.startsWith("--stdout=") || token.startsWith("--stdout-mode="));
-  return flag === undefined ? "none" : flag.slice(flag.indexOf("=") + 1);
+  const flag = argv.find((token) => token.startsWith("--stdout="));
+  return flag === undefined ? "none" : flag.slice("--stdout=".length);
 }
 
 const STDOUT_TEXT = {
@@ -161,7 +161,7 @@ async function startOrrery(t, respond = (request, response, body) => {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, received };
 }
 
-/** Spawn one declared hook command in a workspace directory, never the plugin root. */
+/** Spawn one declared hook command in a workspace directory, never the Integration root. */
 async function runHookCommand(t, argv, { stdin = "", env = {} } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), "orrery-hook-workspace-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
@@ -314,8 +314,19 @@ for (const integration of INTEGRATIONS) {
     { timeout: 10_000 }, async (t) => {
       const { baseUrl, received } = await startOrrery(t);
       const { configFile } = await configFixture(t, baseUrl);
+      const dir = await mkdtemp(join(tmpdir(), "orrery-hook-partial-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      // A readable env key file: the env source is still incomplete without a URL.
+      const envKeyFile = join(dir, "env.agent.key");
+      await writeFile(envKeyFile, `${ENV_KEY}\n`, { mode: 0o600 });
       const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
-      for (const env of [{ ORRERY_URL: baseUrl }, { ORRERY_API_KEY: ENV_KEY }, { ORRERY_AGENT_KEY: ENV_KEY }]) {
+      for (const env of [
+        { ORRERY_URL: baseUrl },
+        { ORRERY_API_KEY: ENV_KEY },
+        { ORRERY_AGENT_KEY: ENV_KEY },
+        { ORRERY_API_KEY_FILE: envKeyFile },
+        { ORRERY_AGENT_KEY_FILE: envKeyFile },
+      ]) {
         const result = await runHookCommand(t, hook.argv, {
           stdin: hookPayload("SessionStart"),
           env: { ...env, ORRERY_CONFIG_FILE: configFile },
@@ -407,13 +418,35 @@ for (const integration of INTEGRATIONS) {
       assert.equal(row.accepted, false);
     });
 
+  test(`${integration.id} hook caps stdin at 1 MiB instead of buffering a runaway payload`,
+    { timeout: 20_000 }, async (t) => {
+      const { baseUrl, received } = await startOrrery(t);
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      // 2 MiB of an otherwise valid payload: the strict cap truncates it, so the
+      // JSON is malformed and nothing is reported. The session still proceeds.
+      const oversized = JSON.stringify({
+        hook_event_name: "SessionStart",
+        session_id: SESSION,
+        padding: "A".repeat(2 * 1024 * 1024),
+      });
+      assert.ok(Buffer.byteLength(oversized) > 1024 * 1024);
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: oversized,
+        env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+      });
+      assert.equal(result.code, 0);
+      assert.equal(result.stdout, STDOUT_TEXT[declaredStdoutMode(hook.argv)]);
+      assert.equal(result.stderr, "");
+      assert.equal(received.length, 0, "a truncated payload must not be reported");
+    });
+
   test(`${integration.id} explicit CLI stdout modes are emitted even on empty or malformed stdin`,
     { timeout: 20_000 }, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "orrery-hook-modes-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
       const [hook] = hooks.filter((entry) => entry.event === "PreToolUse");
       for (const mode of Object.keys(STDOUT_TEXT)) {
-        const argv = hook.argv.filter((token) => !token.startsWith("--stdout=") && !token.startsWith("--stdout-mode="));
+        const argv = hook.argv.filter((token) => !token.startsWith("--stdout="));
         argv.push(`--stdout=${mode}`);
         for (const stdin of ["", "{not json", "[]", "null", hookPayload("PreToolUse")]) {
           // Unconfigured on purpose: the stdout contract must not depend on delivery.
