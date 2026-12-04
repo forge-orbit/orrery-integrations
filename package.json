@@ -13,7 +13,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test harnesses/*/scripts/*.test.mjs scripts/*.test.mjs",
+    "test": "node --test harnesses/*/scripts/*.test.mjs scripts/*.test.mjs shared/*.test.mjs",
+    "sync:shared": "node scripts/sync-shared.mjs",
     "smoke:installed": "node scripts/smoke-installed.mjs"
   }
 }

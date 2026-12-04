@@ -1,18 +1,30 @@
 #!/usr/bin/env node
 // Codex CLI -> Orrery run reporting hook.
 //
-// Codex invokes command hooks with one JSON object on stdin. This script maps that object
-// to Orrery's hook contract (`POST /api/runs/hook`, schema `orrery.run.hook.v1`) and exits.
-// It is deliberately non-blocking: a hook that fails to reach Orrery must never stop the
-// harness, print to stdout, or leak the API key. All diagnostics are opt-in and redacted;
-// the key is read from the environment (or a local file) at run time and is never part of
-// the request body, a log line, or a committed file.
+// Codex invokes command hooks with one JSON object on stdin. This file is a thin,
+// pure event mapper: stdin reading, credential resolution, transport, redaction,
+// tracing, and stdout formatting live in the synced shared runtime
+// (`./hook-runtime.mjs`).
+//
+// It is deliberately non-blocking: a hook that fails to reach Orrery must never
+// stop the harness, print to stdout, or leak the API key. All diagnostics are
+// opt-in and redacted; the key is read at run time and is never part of the
+// request body, a log line, or a committed file.
 
-import { appendFile, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  HOOK_SCHEMA,
+  hookEndpoint,
+  postReport as postHookReport,
+  readKey as readEnvKey,
+  readStdin,
+  redact,
+  runHook,
+} from "./hook-runtime.mjs";
+import { trimmed } from "./credentials.mjs";
 
-export const SCHEMA = "orrery.run.hook.v1";
+export const SCHEMA = HOOK_SCHEMA;
 export const HARNESS = "codex";
 
 // Codex hook event -> Orrery run event. SessionStart covers both `startup` and `resume`:
@@ -35,8 +47,6 @@ const EVENT_MAP = {
   PreModelRequest: "run_heartbeat",
   PostModelRequest: "run_heartbeat",
 };
-
-const MAX_STDIN_BYTES = 1024 * 1024;
 
 /** Map a raw Codex hook event name to a RunEventType, or null when the event is ignored. */
 export function mapEvent(hook) {
@@ -81,119 +91,38 @@ export function buildReport(hook, options = {}) {
   return report;
 }
 
-/** Remove credential-shaped substrings from anything we might write to a log or stderr. */
-export function redact(text) {
-  return String(text)
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <redacted>")
-    .replace(/orr_ak_[A-Za-z0-9_-]+/g, "orr_ak_<redacted>")
-    .replace(/\b(?:sk|ghp|github_pat|xoxb)-[A-Za-z0-9_-]{8,}/g, "<redacted>")
-    .replace(/(Authorization\s*[:=]\s*)"[^"]*"/gi, '$1"<redacted>"');
+export { redact };
+
+/** The API key comes from the process environment, never from the payload. */
+export function readKey() {
+  return readEnvKey(process.env);
 }
 
-/** The API key comes from the process environment or a local file, never from the payload. */
-export async function readKey() {
-  const inline = trimmedString(process.env.ORRERY_API_KEY ?? process.env.ORRERY_AGENT_KEY);
-  if (inline !== null) return inline;
-  const file = trimmedString(process.env.ORRERY_API_KEY_FILE ?? process.env.ORRERY_AGENT_KEY_FILE);
-  if (file === null) return null;
-  try {
-    return trimmedString(await readFile(file, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
+/** The `/api/runs/hook` endpoint for a base URL, preserving reverse-proxy subpaths. */
 export function endpoint(base) {
-  const trimmed = trimmedString(base);
-  if (trimmed === null || !URL.canParse(trimmed)) return null;
-  const url = new URL(trimmed);
-  if (!["http:", "https:"].includes(url.protocol) ||
-      url.username || url.password || url.search || url.hash) {
-    return null;
-  }
-  url.pathname = url.pathname.replace(/\/+$/, "") + "/api/runs/hook";
-  return url.href;
+  return hookEndpoint(base)?.href ?? null;
 }
 
 /**
  * POST one report. Return true only on a 2xx. Every failure is swallowed: a hook must never
  * block the conversation, and the key must never appear in an error we might emit.
  */
-export async function postReport(report, options = {}) {
-  const url = endpoint(options.baseUrl ?? process.env.ORRERY_URL);
-  const key = options.key ?? (await readKey());
-  if (url === null || key === null) return false;
-  const timeoutMs = options.timeoutMs ?? Number(process.env.ORRERY_HOOK_TIMEOUT_MS ?? 3000);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify(report),
-      redirect: "error",
-      signal: controller.signal,
-    });
-    await response.text(); // consume the body so the connection is released
-    return response.ok;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+export function postReport(report, options = {}) {
+  return postHookReport(report, { defaultTimeoutMs: 3000, ...options });
 }
 
-async function trace(line) {
-  const path = trimmedString(process.env.ORRERY_HOOK_TRACE);
-  if (path === null) return;
-  try {
-    await appendFile(path, `${redact(line)}\n`, "utf8");
-  } catch {
-    // Tracing is best-effort and non-blocking too.
-  }
-}
+export { readStdin };
 
-export function readStdin() {
-  return new Promise((resolvePromise) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => {
-      if (Buffer.byteLength(data) < MAX_STDIN_BYTES) data += chunk;
-    });
-    process.stdin.on("end", () => resolvePromise(data));
-    process.stdin.on("error", () => resolvePromise(data));
+/** Entry point. Always resolves, always exits 0, and writes only the configured stdout mode. */
+export function main() {
+  return runHook({
+    map: (input, { at, harnessVersion }) => buildReport(input, { at, harnessVersion }),
+    harnessVersion: trimmed(process.env.ORRERY_CODEX_VERSION),
+    defaultTimeoutMs: 3000,
   });
 }
 
-/** Entry point. Always resolves, always exits 0, and never writes to stdout. */
-export async function main() {
-  try {
-    const raw = await readStdin();
-    const hook = JSON.parse(raw);
-    const report = buildReport(hook, { harnessVersion: process.env.ORRERY_CODEX_VERSION });
-    if (report === null) return;
-    const ok = await postReport(report);
-    await trace(
-      JSON.stringify({
-        event: report.event,
-        nativeSessionId: report.runKey.nativeSessionId,
-        model: report.model,
-        harnessVersion: report.harnessVersion,
-        agentId: report.agentId ?? null,
-        agentType: report.agentType ?? null,
-        accepted: ok,
-        at: report.at,
-      }),
-    );
-    if (!ok && trimmedString(process.env.ORRERY_HOOK_DEBUG) !== null) {
-      process.stderr.write(redact(`orrery hook: report failed for ${report.event}\n`));
-    }
-  } catch {
-    // Malformed stdin, no key, network failure: all advisory. The harness continues.
-  }
-}
-
-const invokedPath = trimmedString(process.argv[1]);
+const invokedPath = trimmed(process.argv[1]);
 if (invokedPath !== null && resolve(invokedPath) === fileURLToPath(import.meta.url)) {
   await main();
 }

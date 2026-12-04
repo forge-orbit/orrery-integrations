@@ -1,0 +1,440 @@
+// Seam 2: manifest-driven packaged hook subprocess contract.
+//
+// Reads each Bridge Integration's real `hooks/hooks.json`, expands its own
+// path variable, and spawns the real command in a workspace working directory
+// (never the plugin root) against a loopback mock Orrery server.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const ENV_KEY = "orr_ak_hook_env_key_do_not_leak";
+const DISK_KEY = "orr_ak_hook_disk_key_do_not_leak";
+const SESSION = "hook-contract-session-01";
+
+/** Fields a harness may legitimately send; nothing else may reach Orrery. */
+const ALLOWED_BODY_KEYS = new Set([
+  "schema", "event", "runKey", "runId", "model", "harnessVersion", "agentId", "agentType", "at",
+]);
+const ALLOWED_RUN_KEY_KEYS = new Set(["harness", "nativeSessionId"]);
+
+/** Sensitive harness fields that must never be read, logged, or transmitted. */
+const FORBIDDEN_MARKERS = [
+  "PRIVATE_TRANSCRIPT_MARKER",
+  "PRIVATE_TOOL_INPUT_MARKER",
+  "PRIVATE_TOOL_RESPONSE_MARKER",
+  "PRIVATE_PROMPT_MARKER",
+  "PRIVATE_ANSWER_MARKER",
+  "/home/private/transcript.jsonl",
+];
+
+const INTEGRATIONS = [
+  {
+    id: "claude-code",
+    rootVariable: "${CLAUDE_PLUGIN_ROOT}",
+    events: {
+      SessionStart: "run_started",
+      UserPromptSubmit: "run_started",
+      PreToolUse: "run_heartbeat",
+      PostToolUse: "run_heartbeat",
+      Stop: "run_ended",
+      SubagentStop: "run_ended",
+      SessionEnd: "run_ended",
+    },
+  },
+  {
+    id: "codex",
+    rootVariable: "${PLUGIN_ROOT}",
+    events: {
+      SessionStart: "run_started",
+      SessionEnd: "run_ended",
+      PreToolUse: "run_heartbeat",
+      PostToolUse: "run_heartbeat",
+      UserPromptSubmit: "run_heartbeat",
+      SubagentStart: "child_started",
+      SubagentStop: "child_ended",
+    },
+  },
+];
+
+function harnessRoot(id) {
+  return fileURLToPath(new URL(`../harnesses/${id}/`, import.meta.url)).replace(/\/$/, "");
+}
+
+/** Split a manifest command string into argv, honouring quotes and escapes. */
+function tokenize(command) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let started = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index];
+    if (quote !== null) {
+      if (char === "\\" && quote === '"' && index + 1 < command.length) {
+        current += command[++index];
+      } else if (char === quote) {
+        quote = null;
+      } else {
+        current += char;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      started = true;
+    } else if (char === "\\") {
+      current += command[++index] ?? "";
+      started = true;
+    } else if (/\s/.test(char)) {
+      if (started) tokens.push(current);
+      current = "";
+      started = false;
+    } else {
+      current += char;
+      started = true;
+    }
+  }
+  if (started) tokens.push(current);
+  return tokens;
+}
+
+/** Every declared hook command in a Bridge Integration's real hooks.json. */
+async function declaredHooks(integration) {
+  const root = harnessRoot(integration.id);
+  const config = JSON.parse(await readFile(join(root, "hooks", "hooks.json"), "utf8"));
+  const declared = [];
+  for (const [event, groups] of Object.entries(config.hooks)) {
+    for (const group of groups) {
+      for (const hook of group.hooks) {
+        assert.equal(hook.type, "command", `${integration.id} ${event} must be a command hook`);
+        const tokens = tokenize(hook.command).map((token) =>
+          token.replaceAll(integration.rootVariable, root));
+        assert.ok(tokens.some((token) => token.endsWith("/scripts/report-hook.mjs")),
+          `${integration.id} ${event} must invoke scripts/report-hook.mjs`);
+        declared.push({ event, argv: tokens });
+      }
+    }
+  }
+  return declared;
+}
+
+/** The stdout mode a manifest command declares, or `none` when it declares none. */
+function declaredStdoutMode(argv) {
+  const flag = argv.find((token) => token.startsWith("--stdout=") || token.startsWith("--stdout-mode="));
+  return flag === undefined ? "none" : flag.slice(flag.indexOf("=") + 1);
+}
+
+const STDOUT_TEXT = {
+  none: "",
+  "empty-json": "{}\n",
+  "permission-allow": '{"permission":"allow"}\n',
+  "decision-allow": '{"decision":"allow"}\n',
+};
+
+/** A loopback Orrery `/api/runs/hook` stand-in that records every request. */
+async function startOrrery(t, respond = (request, response, body) => {
+  response.writeHead(200, { "content-type": "application/json" });
+  response.end('{"accepted":true}');
+}) {
+  const received = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += String(chunk);
+    });
+    request.on("end", () => {
+      received.push({ url: request.url, method: request.method, headers: request.headers, body });
+      respond(request, response, body);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { baseUrl: `http://127.0.0.1:${server.address().port}`, received };
+}
+
+/** Spawn one declared hook command in a workspace directory, never the plugin root. */
+async function runHookCommand(t, argv, { stdin = "", env = {} } = {}) {
+  const workspace = await mkdtemp(join(tmpdir(), "orrery-hook-workspace-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const started = Date.now();
+  const child = spawn(argv[0], argv.slice(1), {
+    cwd: workspace,
+    env: { PATH: process.env.PATH, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += String(chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  const closed = new Promise((done) => child.on("close", done));
+  child.stdin.on("error", () => {});
+  child.stdin.end(stdin);
+  const code = await closed;
+  return { code, stdout, stderr, elapsed: Date.now() - started };
+}
+
+function hookPayload(event, extra = {}) {
+  return JSON.stringify({
+    hook_event_name: event,
+    session_id: SESSION,
+    model: "contract-model-1",
+    harness_version: "9.9.9",
+    cwd: "/home/private/workspace",
+    transcript_path: "/home/private/transcript.jsonl",
+    tool_input: { prompt: "PRIVATE_TOOL_INPUT_MARKER" },
+    tool_response: { content: "PRIVATE_TOOL_RESPONSE_MARKER" },
+    prompt: "PRIVATE_PROMPT_MARKER",
+    last_assistant_message: "PRIVATE_ANSWER_MARKER",
+    ...extra,
+  });
+}
+
+/** A config.json fixture whose key file lives outside the workspace cwd. */
+async function configFixture(t, baseUrl, subpath = "") {
+  const dir = await mkdtemp(join(tmpdir(), "orrery-hook-config-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, "keys"), { recursive: true });
+  await writeFile(join(dir, "keys", "agent.key"), `${DISK_KEY}\n`, { mode: 0o600 });
+  const configFile = join(dir, "config.json");
+  await writeFile(configFile, JSON.stringify({
+    version: 1,
+    url: `${baseUrl}${subpath}`,
+    apiKeyFile: "keys/agent.key",
+  }));
+  return { configFile };
+}
+
+function assertPrivacy(body) {
+  const sent = JSON.parse(body);
+  for (const key of Object.keys(sent)) {
+    assert.ok(ALLOWED_BODY_KEYS.has(key), `unexpected body field ${key}`);
+  }
+  for (const key of Object.keys(sent.runKey)) {
+    assert.ok(ALLOWED_RUN_KEY_KEYS.has(key), `unexpected runKey field ${key}`);
+  }
+  for (const marker of FORBIDDEN_MARKERS) {
+    assert.ok(!body.includes(marker), `${marker} leaked into the request body`);
+  }
+  for (const secret of [ENV_KEY, DISK_KEY]) {
+    assert.ok(!body.includes(secret), "a credential leaked into the request body");
+  }
+  return sent;
+}
+
+for (const integration of INTEGRATIONS) {
+  const hooks = await declaredHooks(integration);
+
+  test(`${integration.id} hooks.json declares exactly the expected lifecycle events`, () => {
+    assert.deepEqual(hooks.map((hook) => hook.event).toSorted(), Object.keys(integration.events).toSorted());
+  });
+
+  test(`${integration.id} every declared hook reports the mapped orrery.run.hook.v1 payload`,
+    { timeout: 30_000 }, async (t) => {
+      for (const hook of hooks) {
+        const { baseUrl, received } = await startOrrery(t);
+        const result = await runHookCommand(t, hook.argv, {
+          stdin: hookPayload(hook.event),
+          env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+        });
+        assert.equal(result.code, 0, `${hook.event} must exit 0 (stderr: ${result.stderr})`);
+        assert.equal(result.stdout, STDOUT_TEXT[declaredStdoutMode(hook.argv)],
+          `${hook.event} stdout contract`);
+        assert.equal(received.length, 1, `${hook.event} must report exactly once`);
+        const request = received[0];
+        assert.equal(request.method, "POST");
+        assert.equal(request.url, "/api/runs/hook");
+        assert.equal(request.headers.authorization, `Bearer ${ENV_KEY}`);
+        const sent = assertPrivacy(request.body);
+        assert.equal(sent.schema, "orrery.run.hook.v1");
+        assert.equal(sent.event, integration.events[hook.event], hook.event);
+        assert.deepEqual(sent.runKey, { harness: integration.id, nativeSessionId: SESSION });
+        assert.ok(!Number.isNaN(Date.parse(sent.at)));
+      }
+    });
+
+  test(`${integration.id} hook authenticates from config.json when no ORRERY_* variable is set`,
+    { timeout: 10_000 }, async (t) => {
+      const { baseUrl, received } = await startOrrery(t);
+      const { configFile } = await configFixture(t, baseUrl);
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: { ORRERY_CONFIG_FILE: configFile },
+      });
+      assert.equal(result.code, 0);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].headers.authorization, `Bearer ${DISK_KEY}`);
+      assert.equal(assertPrivacy(received[0].body).event, "run_started");
+    });
+
+  test(`${integration.id} hook preserves a reverse-proxied subpath`, { timeout: 10_000 }, async (t) => {
+    const { baseUrl, received } = await startOrrery(t);
+    const { configFile } = await configFixture(t, baseUrl, "/orrery");
+    const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: hookPayload("SessionStart"),
+      env: { ORRERY_CONFIG_FILE: configFile },
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(received.map((request) => request.url), ["/orrery/api/runs/hook"]);
+  });
+
+  test(`${integration.id} hook refuses a 302 redirect without following it`, { timeout: 10_000 }, async (t) => {
+    const seen = [];
+    const { baseUrl, received } = await startOrrery(t, (request, response) => {
+      seen.push(request.url);
+      response.writeHead(302, { location: "/redirected" });
+      response.end();
+    });
+    const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: hookPayload("SessionStart"),
+      env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, STDOUT_TEXT[declaredStdoutMode(hook.argv)]);
+    assert.deepEqual(seen, ["/api/runs/hook"], "the 302 must never be followed");
+    assert.equal(received.length, 1);
+  });
+
+  test(`${integration.id} hook is a silent no-op when a partial env Credential Source is set`,
+    { timeout: 10_000 }, async (t) => {
+      const { baseUrl, received } = await startOrrery(t);
+      const { configFile } = await configFixture(t, baseUrl);
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      for (const env of [{ ORRERY_URL: baseUrl }, { ORRERY_API_KEY: ENV_KEY }, { ORRERY_AGENT_KEY: ENV_KEY }]) {
+        const result = await runHookCommand(t, hook.argv, {
+          stdin: hookPayload("SessionStart"),
+          env: { ...env, ORRERY_CONFIG_FILE: configFile },
+        });
+        assert.equal(result.code, 0);
+        assert.equal(result.stdout, STDOUT_TEXT[declaredStdoutMode(hook.argv)]);
+      }
+      assert.equal(received.length, 0, "a mixed Credential Source must never reach Orrery");
+    });
+
+  test(`${integration.id} unconfigured hook is a silent no-op that never contacts localhost`,
+    { timeout: 10_000 }, async (t) => {
+      const { received } = await startOrrery(t);
+      const dir = await mkdtemp(join(tmpdir(), "orrery-hook-empty-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+      });
+      assert.equal(result.code, 0);
+      assert.equal(result.stdout, STDOUT_TEXT[declaredStdoutMode(hook.argv)]);
+      assert.equal(result.stderr, "");
+      assert.equal(received.length, 0);
+    });
+
+  test(`${integration.id} hook fails open on HTTP errors, unreachable Orrery, and timeouts`,
+    { timeout: 20_000 }, async (t) => {
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const expected = STDOUT_TEXT[declaredStdoutMode(hook.argv)];
+
+      const failing = await startOrrery(t, (request, response) => {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end('{"error":"boom"}');
+      });
+      const errored = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: { ORRERY_URL: failing.baseUrl, ORRERY_API_KEY: ENV_KEY },
+      });
+      assert.equal(errored.code, 0);
+      assert.equal(errored.stdout, expected);
+
+      const unreachable = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
+      });
+      assert.equal(unreachable.code, 0);
+      assert.equal(unreachable.stdout, expected);
+
+      // A server that accepts the connection but never answers must not stall the session.
+      const stalled = await startOrrery(t, () => {});
+      const timedOut = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: { ORRERY_URL: stalled.baseUrl, ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
+      });
+      assert.equal(timedOut.code, 0);
+      assert.equal(timedOut.stdout, expected);
+      assert.ok(timedOut.elapsed < 5000, `a stalled Orrery must not block the session (${timedOut.elapsed}ms)`);
+    });
+
+  test(`${integration.id} hook never leaks a credential to stdout, stderr, or the trace file`,
+    { timeout: 10_000 }, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "orrery-hook-trace-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const traceFile = join(dir, "trace.jsonl");
+      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload("SessionStart"),
+        env: {
+          ORRERY_URL: "http://127.0.0.1:1",
+          ORRERY_API_KEY: ENV_KEY,
+          ORRERY_HOOK_TIMEOUT_MS: "250",
+          ORRERY_HOOK_DEBUG: "1",
+          ORRERY_HOOK_TRACE: traceFile,
+        },
+      });
+      assert.equal(result.code, 0);
+      const trace = await readFile(traceFile, "utf8");
+      for (const sink of [result.stdout, result.stderr, trace]) {
+        assert.ok(!sink.includes(ENV_KEY), "the API key leaked into a diagnostic sink");
+        assert.ok(!sink.includes("do_not_leak"), "a key fragment leaked into a diagnostic sink");
+      }
+      for (const marker of FORBIDDEN_MARKERS) {
+        assert.ok(!trace.includes(marker), `${marker} leaked into the trace file`);
+      }
+      const [row] = trace.trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(row.event, "run_started");
+      assert.equal(row.nativeSessionId, SESSION);
+      assert.equal(row.accepted, false);
+    });
+
+  test(`${integration.id} explicit CLI stdout modes are emitted even on empty or malformed stdin`,
+    { timeout: 20_000 }, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "orrery-hook-modes-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const [hook] = hooks.filter((entry) => entry.event === "PreToolUse");
+      for (const mode of Object.keys(STDOUT_TEXT)) {
+        const argv = hook.argv.filter((token) => !token.startsWith("--stdout=") && !token.startsWith("--stdout-mode="));
+        argv.push(`--stdout=${mode}`);
+        for (const stdin of ["", "{not json", "[]", "null", hookPayload("PreToolUse")]) {
+          // Unconfigured on purpose: the stdout contract must not depend on delivery.
+          const result = await runHookCommand(t, argv, {
+            stdin,
+            env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+          });
+          assert.equal(result.code, 0, `mode=${mode} stdin=${JSON.stringify(stdin)}`);
+          assert.equal(result.stdout, STDOUT_TEXT[mode],
+            `mode=${mode} stdin=${JSON.stringify(stdin)}`);
+          assert.equal(result.stderr, "");
+        }
+      }
+    });
+}
+
+test("an unknown stdout mode falls back to writing nothing", { timeout: 10_000 }, async (t) => {
+  const root = harnessRoot("claude-code");
+  const result = await runHookCommand(t, [
+    "node", join(root, "scripts", "report-hook.mjs"), "--stdout=not-a-mode",
+  ], { stdin: hookPayload("Stop"), env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY } });
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "");
+});
