@@ -106,17 +106,98 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
   }
 });
 
-test("both installable packages carry the same MCP transport", () => {
+test("Cursor marketplace and plugin manifests are valid and consistent", () => {
+  const marketplace = readJson(".cursor-plugin/marketplace.json");
+  assert.equal(marketplace.name, "forge-orbit");
+  assert.match(marketplace.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "a marketplace name must be kebab-case");
+  assert.equal(marketplace.owner?.name, "Forge Orbit");
+  assert.ok(marketplace.metadata?.description);
+  assert.ok(Array.isArray(marketplace.plugins) && marketplace.plugins.length >= 1);
+
+  const packageVersion = readJson("package.json").version;
+
+  for (const entry of marketplace.plugins) {
+    assert.equal(entry.name, "orrery");
+    assert.equal(typeof entry.source, "string");
+    assert.equal(entry.source, "harnesses/cursor");
+    const pluginDir = resolve(ROOT, entry.source);
+    assert.ok(existsSync(pluginDir), `plugin source missing: ${entry.source}`);
+
+    const manifest = readJson(`${entry.source}/.cursor-plugin/plugin.json`);
+    assert.equal(manifest.name, entry.name);
+    assert.equal(manifest.version, entry.version);
+    assert.equal(manifest.version, packageVersion, "the plugin version must match the repository version");
+    assert.ok(manifest.description);
+    assert.ok(manifest.author?.name);
+    assert.equal(manifest.license, "MIT");
+    assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.length > 0);
+
+    // Branding: a bundled 1:1 square SVG that renders on light and dark themes.
+    assert.equal(manifest.logo, "assets/logo.svg");
+    assert.ok(existsSync(resolve(pluginDir, manifest.logo)), `logo missing: ${manifest.logo}`);
+    const logo = readText(`${entry.source}/${manifest.logo}`);
+    assert.match(logo, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.match(logo, /viewBox="0 0 128 128"/, "the logo must be a 1:1 square");
+    assert.match(logo, /width="128"/);
+    assert.match(logo, /height="128"/);
+    assert.match(logo, /<\/svg>\s*$/);
+
+    const mcp = readJson(`${entry.source}/${manifest.mcpServers}`);
+    const server = mcp.mcpServers?.orrery;
+    assert.ok(server, "expected mcpServers.orrery");
+    assert.equal(server.type, "stdio");
+    assert.equal(server.command, "node");
+    assert.deepEqual(server.args, ["${CURSOR_PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
+
+    assertHookCommands(entry.source, "${CURSOR_PLUGIN_ROOT}");
+
+    // Cursor uses camelCase Agents Window event names, and its permission hooks
+    // fail closed on invalid or empty stdout, so the allow mode is mandatory.
+    const hooks = readJson(`${entry.source}/hooks/hooks.json`).hooks;
+    assert.deepEqual(Object.keys(hooks).toSorted(), [
+      "beforeSubmitPrompt",
+      "postToolUse",
+      "postToolUseFailure",
+      "preToolUse",
+      "sessionEnd",
+      "sessionStart",
+      "stop",
+      "subagentStart",
+      "subagentStop",
+    ]);
+    const permissionEvents = new Set(["preToolUse", "subagentStart"]);
+    for (const [event, groups] of Object.entries(hooks)) {
+      assert.match(event, /^[a-z][A-Za-z]*$/, `${event} must be a camelCase Cursor event name`);
+      const expected = permissionEvents.has(event) ? "permission-allow" : "empty-json";
+      for (const group of groups) {
+        for (const hook of group.hooks) {
+          assert.ok(
+            hook.command.includes(`--stdout=${expected}`),
+            `${event} must pass --stdout=${expected}`,
+          );
+          assert.ok(
+            hook.command.includes("${CURSOR_PLUGIN_ROOT}/scripts/report-hook.mjs"),
+            `${event} must resolve the script through the plugin root so a workspace-root cwd still works`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test("every installable package carries the same MCP transport", async () => {
   const script = "scripts/mcp-stdio.mjs";
-  assert.deepEqual(
-    readFileSync(resolve(ROOT, "harnesses/codex", script)),
-    readFileSync(resolve(ROOT, "harnesses/claude-code", script)),
-  );
+  const ids = await bridgeIntegrations();
+  assert.ok(ids.length >= 3, "expected at least three Bridge Integrations");
+  const canonical = readFileSync(resolve(ROOT, "shared", "mcp-stdio.mjs"));
+  for (const id of ids) {
+    assert.deepEqual(readFileSync(resolve(ROOT, "harnesses", id, script)), canonical, id);
+  }
 });
 
 test("every Bridge Integration bundles a byte-for-byte copy of the shared runtime", async () => {
   const ids = await bridgeIntegrations();
-  for (const required of ["claude-code", "codex"]) {
+  for (const required of ["claude-code", "codex", "cursor"]) {
     assert.ok(ids.includes(required), `${required} must be a Bridge Integration`);
   }
   for (const name of SHARED_MODULES) {

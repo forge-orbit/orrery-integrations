@@ -16,7 +16,13 @@ import { fileURLToPath } from "node:url";
 
 const credential = "integration-test-agent-key";
 const diskCredential = "integration-test-disk-key";
-const BRIDGE_INTEGRATIONS = ["claude-code", "codex"];
+const BRIDGE_INTEGRATIONS = ["claude-code", "codex", "cursor"];
+/** Each harness's own MCP config file name inside its Integration root. */
+const MCP_CONFIG_FILES = {
+  "claude-code": ".mcp.json",
+  codex: ".mcp.json",
+  cursor: "mcp.json",
+};
 /** Variables a harness always passes through, independent of `env_vars`. */
 const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 
@@ -92,7 +98,9 @@ function childEnv(config, env) {
 /** Spawn the packaged MCP command exactly as the harness manifest declares it. */
 async function spawnBridge(t, harness, env) {
   const root = harnessRoot(harness);
-  const config = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")).mcpServers.orrery;
+  const configFile = MCP_CONFIG_FILES[harness];
+  assert.ok(configFile !== undefined, `no MCP config file declared for ${harness}`);
+  const config = JSON.parse(await readFile(join(root, configFile), "utf8")).mcpServers.orrery;
   const args = config.args.map((arg) => expandPathVariables(arg, root.replace(/\/$/, "")));
   const childEnvVars = childEnv(config, env);
   const child = spawn(config.command, args, {
@@ -433,6 +441,24 @@ test("the installed wait tool renews only the matching claim and returns the inb
     assert.deepEqual(calls, ["list_issue_questions", "resume_work_session", "renew_claim", "list_issue_questions"]);
     assert.equal(result.result.structuredContent.question.answer, "green");
   });
+
+test("the Cursor manifest expands ${CURSOR_PLUGIN_ROOT} and launches the bundled transport", {
+  timeout: 10_000,
+}, async (t) => {
+  const root = harnessRoot("cursor").replace(/\/$/, "");
+  const config = JSON.parse(await readFile(join(root, MCP_CONFIG_FILES.cursor), "utf8")).mcpServers.orrery;
+  assert.equal(config.type, "stdio");
+  assert.deepEqual(config.args, ["${CURSOR_PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
+
+  const { baseUrl, requests } = await startOrrery(t, noopHandler);
+  const { call, child } = await spawnBridge(t, "cursor", {
+    ORRERY_URL: baseUrl,
+    ORRERY_API_KEY: credential,
+  });
+  assert.deepEqual(child.spawnargs, ["node", join(root, "scripts", "mcp-stdio.mjs")]);
+  assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+  assert.deepEqual(requests.map((request) => request.url), ["/mcp"]);
+});
 
 test("the Codex manifest allowlist is enforced, so unlisted variables never reach the bridge",
   { timeout: 10_000 }, async (t) => {

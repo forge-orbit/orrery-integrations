@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -19,7 +19,7 @@ const SESSION = "hook-contract-session-01";
 
 /** Fields a harness may legitimately send; nothing else may reach Orrery. */
 const ALLOWED_BODY_KEYS = new Set([
-  "schema", "event", "runKey", "runId", "model", "harnessVersion", "agentId", "agentType", "at",
+  "schema", "event", "runKey", "runId", "model", "harnessVersion", "agentId", "agentType", "child", "at",
 ]);
 const ALLOWED_RUN_KEY_KEYS = new Set(["harness", "nativeSessionId"]);
 
@@ -28,15 +28,21 @@ const FORBIDDEN_MARKERS = [
   "PRIVATE_TRANSCRIPT_MARKER",
   "PRIVATE_TOOL_INPUT_MARKER",
   "PRIVATE_TOOL_RESPONSE_MARKER",
+  "PRIVATE_TOOL_OUTPUT_MARKER",
   "PRIVATE_PROMPT_MARKER",
   "PRIVATE_ANSWER_MARKER",
+  "PRIVATE_TEXT_MARKER",
+  "PRIVATE_SUMMARY_MARKER",
   "/home/private/transcript.jsonl",
+  "/home/private/agent-transcript.jsonl",
 ];
 
 const INTEGRATIONS = [
   {
     id: "claude-code",
     rootVariable: "${CLAUDE_PLUGIN_ROOT}",
+    startEvent: "SessionStart",
+    permissionEvents: ["PreToolUse"],
     events: {
       SessionStart: "run_started",
       UserPromptSubmit: "run_started",
@@ -50,6 +56,8 @@ const INTEGRATIONS = [
   {
     id: "codex",
     rootVariable: "${PLUGIN_ROOT}",
+    startEvent: "SessionStart",
+    permissionEvents: ["PreToolUse"],
     events: {
       SessionStart: "run_started",
       SessionEnd: "run_ended",
@@ -59,6 +67,25 @@ const INTEGRATIONS = [
       SubagentStart: "child_started",
       SubagentStop: "child_ended",
     },
+  },
+  {
+    id: "cursor",
+    rootVariable: "${CURSOR_PLUGIN_ROOT}",
+    startEvent: "sessionStart",
+    // Cursor fails closed on these two: invalid or empty stdout blocks the action.
+    permissionEvents: ["preToolUse", "subagentStart"],
+    events: {
+      sessionStart: "run_started",
+      sessionEnd: "run_ended",
+      beforeSubmitPrompt: "run_heartbeat",
+      preToolUse: "run_heartbeat",
+      postToolUse: "run_heartbeat",
+      postToolUseFailure: "run_heartbeat",
+      stop: "run_heartbeat",
+      subagentStart: "child_started",
+      subagentStop: "child_ended",
+    },
+    payload: (event, extra) => cursorPayload(event, extra),
   },
 ];
 
@@ -183,7 +210,7 @@ async function runHookCommand(t, argv, { stdin = "", env = {} } = {}) {
   child.stdin.on("error", () => {});
   child.stdin.end(stdin);
   const code = await closed;
-  return { code, stdout, stderr, elapsed: Date.now() - started };
+  return { code, stdout, stderr, cwd: workspace, elapsed: Date.now() - started };
 }
 
 function hookPayload(event, extra = {}) {
@@ -194,12 +221,58 @@ function hookPayload(event, extra = {}) {
     harness_version: "9.9.9",
     cwd: "/home/private/workspace",
     transcript_path: "/home/private/transcript.jsonl",
+    agent_transcript_path: "/home/private/agent-transcript.jsonl",
     tool_input: { prompt: "PRIVATE_TOOL_INPUT_MARKER" },
     tool_response: { content: "PRIVATE_TOOL_RESPONSE_MARKER" },
+    tool_output: { content: "PRIVATE_TOOL_OUTPUT_MARKER" },
     prompt: "PRIVATE_PROMPT_MARKER",
     last_assistant_message: "PRIVATE_ANSWER_MARKER",
+    text: "PRIVATE_TEXT_MARKER",
+    summary: "PRIVATE_SUMMARY_MARKER",
     ...extra,
   });
+}
+
+/**
+ * A realistic Cursor (Grok Build) Agents Window payload: camelCase event name,
+ * conversation ids, `model_id` / `cursor_version`, and subagent attribution on
+ * the two subagent events.
+ */
+function cursorPayload(event, extra = {}) {
+  const subagent = event === "subagentStart" || event === "subagentStop";
+  return JSON.stringify({
+    hook_event_name: event,
+    conversation_id: SESSION,
+    generation_id: "hook-contract-generation-01",
+    session_id: SESSION,
+    model: "display-model",
+    model_id: "contract-model-1",
+    cursor_version: "9.9.9",
+    workspace_roots: ["/home/private/workspace"],
+    user_email: "developer@example.com",
+    transcript_path: "/home/private/transcript.jsonl",
+    agent_transcript_path: "/home/private/agent-transcript.jsonl",
+    prompt: "PRIVATE_PROMPT_MARKER",
+    text: "PRIVATE_TEXT_MARKER",
+    summary: "PRIVATE_SUMMARY_MARKER",
+    tool_input: { prompt: "PRIVATE_TOOL_INPUT_MARKER" },
+    tool_output: { content: "PRIVATE_TOOL_OUTPUT_MARKER" },
+    ...(subagent
+      ? {
+          parent_conversation_id: SESSION,
+          subagent_id: "hook-contract-subagent-01",
+          subagent_type: "explore",
+          subagent_model: "contract-model-mini",
+        }
+      : {}),
+    ...extra,
+  });
+}
+
+/** The stdin a given Integration's harness would actually pipe to its hook. */
+function payloadFor(integration, event, extra = {}) {
+  const build = integration.payload ?? ((name) => hookPayload(name));
+  return build(event, extra);
 }
 
 /** A config.json fixture whose key file lives outside the workspace cwd. */
@@ -225,6 +298,9 @@ function assertPrivacy(body) {
   for (const key of Object.keys(sent.runKey)) {
     assert.ok(ALLOWED_RUN_KEY_KEYS.has(key), `unexpected runKey field ${key}`);
   }
+  if (sent.child !== undefined) {
+    assert.deepEqual(Object.keys(sent.child), ["model"], "child may only carry a model");
+  }
   for (const marker of FORBIDDEN_MARKERS) {
     assert.ok(!body.includes(marker), `${marker} leaked into the request body`);
   }
@@ -246,7 +322,7 @@ for (const integration of INTEGRATIONS) {
       for (const hook of hooks) {
         const { baseUrl, received } = await startOrrery(t);
         const result = await runHookCommand(t, hook.argv, {
-          stdin: hookPayload(hook.event),
+          stdin: payloadFor(integration, hook.event),
           env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
         });
         assert.equal(result.code, 0, `${hook.event} must exit 0 (stderr: ${result.stderr})`);
@@ -269,9 +345,9 @@ for (const integration of INTEGRATIONS) {
     { timeout: 10_000 }, async (t) => {
       const { baseUrl, received } = await startOrrery(t);
       const { configFile } = await configFixture(t, baseUrl);
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: { ORRERY_CONFIG_FILE: configFile },
       });
       assert.equal(result.code, 0);
@@ -283,9 +359,9 @@ for (const integration of INTEGRATIONS) {
   test(`${integration.id} hook preserves a reverse-proxied subpath`, { timeout: 10_000 }, async (t) => {
     const { baseUrl, received } = await startOrrery(t);
     const { configFile } = await configFixture(t, baseUrl, "/orrery");
-    const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+    const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
     const result = await runHookCommand(t, hook.argv, {
-      stdin: hookPayload("SessionStart"),
+      stdin: payloadFor(integration, integration.startEvent),
       env: { ORRERY_CONFIG_FILE: configFile },
     });
     assert.equal(result.code, 0);
@@ -299,9 +375,9 @@ for (const integration of INTEGRATIONS) {
       response.writeHead(302, { location: "/redirected" });
       response.end();
     });
-    const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+    const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
     const result = await runHookCommand(t, hook.argv, {
-      stdin: hookPayload("SessionStart"),
+      stdin: payloadFor(integration, integration.startEvent),
       env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
     });
     assert.equal(result.code, 0);
@@ -319,7 +395,7 @@ for (const integration of INTEGRATIONS) {
       // A readable env key file: the env source is still incomplete without a URL.
       const envKeyFile = join(dir, "env.agent.key");
       await writeFile(envKeyFile, `${ENV_KEY}\n`, { mode: 0o600 });
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       for (const env of [
         { ORRERY_URL: baseUrl },
         { ORRERY_API_KEY: ENV_KEY },
@@ -328,7 +404,7 @@ for (const integration of INTEGRATIONS) {
         { ORRERY_AGENT_KEY_FILE: envKeyFile },
       ]) {
         const result = await runHookCommand(t, hook.argv, {
-          stdin: hookPayload("SessionStart"),
+          stdin: payloadFor(integration, integration.startEvent),
           env: { ...env, ORRERY_CONFIG_FILE: configFile },
         });
         assert.equal(result.code, 0);
@@ -342,9 +418,9 @@ for (const integration of INTEGRATIONS) {
       const { received } = await startOrrery(t);
       const dir = await mkdtemp(join(tmpdir(), "orrery-hook-empty-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
       });
       assert.equal(result.code, 0);
@@ -355,7 +431,7 @@ for (const integration of INTEGRATIONS) {
 
   test(`${integration.id} hook fails open on HTTP errors, unreachable Orrery, and timeouts`,
     { timeout: 20_000 }, async (t) => {
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       const expected = STDOUT_TEXT[declaredStdoutMode(hook.argv)];
 
       const failing = await startOrrery(t, (request, response) => {
@@ -363,14 +439,14 @@ for (const integration of INTEGRATIONS) {
         response.end('{"error":"boom"}');
       });
       const errored = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: { ORRERY_URL: failing.baseUrl, ORRERY_API_KEY: ENV_KEY },
       });
       assert.equal(errored.code, 0);
       assert.equal(errored.stdout, expected);
 
       const unreachable = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
       });
       assert.equal(unreachable.code, 0);
@@ -379,7 +455,7 @@ for (const integration of INTEGRATIONS) {
       // A server that accepts the connection but never answers must not stall the session.
       const stalled = await startOrrery(t, () => {});
       const timedOut = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: { ORRERY_URL: stalled.baseUrl, ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
       });
       assert.equal(timedOut.code, 0);
@@ -392,9 +468,9 @@ for (const integration of INTEGRATIONS) {
       const dir = await mkdtemp(join(tmpdir(), "orrery-hook-trace-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
       const traceFile = join(dir, "trace.jsonl");
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        stdin: payloadFor(integration, integration.startEvent),
         env: {
           ORRERY_URL: "http://127.0.0.1:1",
           ORRERY_API_KEY: ENV_KEY,
@@ -421,12 +497,13 @@ for (const integration of INTEGRATIONS) {
   test(`${integration.id} hook caps stdin at 1 MiB instead of buffering a runaway payload`,
     { timeout: 20_000 }, async (t) => {
       const { baseUrl, received } = await startOrrery(t);
-      const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
+      const [hook] = hooks.filter((entry) => entry.event === integration.startEvent);
       // 2 MiB of an otherwise valid payload: the strict cap truncates it, so the
       // JSON is malformed and nothing is reported. The session still proceeds.
       const oversized = JSON.stringify({
-        hook_event_name: "SessionStart",
+        hook_event_name: integration.startEvent,
         session_id: SESSION,
+        conversation_id: SESSION,
         padding: "A".repeat(2 * 1024 * 1024),
       });
       assert.ok(Buffer.byteLength(oversized) > 1024 * 1024);
@@ -444,11 +521,17 @@ for (const integration of INTEGRATIONS) {
     { timeout: 20_000 }, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "orrery-hook-modes-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
-      const [hook] = hooks.filter((entry) => entry.event === "PreToolUse");
+      const [hook] = hooks.filter((entry) => entry.event === integration.permissionEvents[0]);
       for (const mode of Object.keys(STDOUT_TEXT)) {
         const argv = hook.argv.filter((token) => !token.startsWith("--stdout="));
         argv.push(`--stdout=${mode}`);
-        for (const stdin of ["", "{not json", "[]", "null", hookPayload("PreToolUse")]) {
+        for (const stdin of [
+          "",
+          "{not json",
+          "[]",
+          "null",
+          payloadFor(integration, integration.permissionEvents[0]),
+        ]) {
           // Unconfigured on purpose: the stdout contract must not depend on delivery.
           const result = await runHookCommand(t, argv, {
             stdin,
@@ -471,3 +554,112 @@ test("an unknown stdout mode falls back to writing nothing", { timeout: 10_000 }
   assert.equal(result.code, 0);
   assert.equal(result.stdout, "");
 });
+
+// --- Cursor (Grok Build) fail-closed and workspace-root specifics -----------
+
+const cursorIntegration = INTEGRATIONS.find((entry) => entry.id === "cursor");
+const cursorHooks = await declaredHooks(cursorIntegration);
+
+test("cursor permission hooks always emit {\"permission\":\"allow\"}, even on empty or malformed stdin",
+  { timeout: 20_000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "orrery-cursor-permission-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    for (const event of cursorIntegration.permissionEvents) {
+      const [hook] = cursorHooks.filter((entry) => entry.event === event);
+      assert.ok(hook, `${event} must be declared in hooks.json`);
+      assert.equal(declaredStdoutMode(hook.argv), "permission-allow",
+        `${event} must declare the allow mode, because Cursor fails closed on it`);
+      for (const stdin of ["", "{not json", "[]", "null", payloadFor(cursorIntegration, event)]) {
+        // Unconfigured on purpose: the allow JSON must not depend on delivery.
+        const result = await runHookCommand(t, hook.argv, {
+          stdin,
+          env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+        });
+        assert.equal(result.code, 0, `${event} ${JSON.stringify(stdin)}`);
+        assert.equal(result.stdout, '{"permission":"allow"}\n', `${event} ${JSON.stringify(stdin)}`);
+        assert.equal(result.stderr, "");
+      }
+    }
+  });
+
+test("cursor observational hooks emit {} and never block", { timeout: 20_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "orrery-cursor-observational-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const hook of cursorHooks.filter((entry) => !cursorIntegration.permissionEvents.includes(entry.event))) {
+    assert.equal(declaredStdoutMode(hook.argv), "empty-json", `${hook.event} stdout mode`);
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: payloadFor(cursorIntegration, hook.event),
+      env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+    });
+    assert.equal(result.code, 0, hook.event);
+    assert.equal(result.stdout, "{}\n", hook.event);
+    assert.equal(result.stderr, "");
+  }
+});
+
+test("cursor stop and subagentStop resolve their script from the workspace root",
+  { timeout: 20_000 }, async (t) => {
+    const root = harnessRoot("cursor");
+    for (const event of ["stop", "subagentStop"]) {
+      const [hook] = cursorHooks.filter((entry) => entry.event === event);
+      assert.ok(hook, `${event} must be declared in hooks.json`);
+      // Cursor runs these two from the workspace root instead of the plugin root,
+      // so a relative `./scripts/...` invocation would not resolve.
+      const script = hook.argv.find((token) => token.endsWith("/scripts/report-hook.mjs"));
+      assert.ok(isAbsolute(script), `${event} must invoke an absolute script path`);
+      assert.ok(script.startsWith(root), `${event} must resolve through ${cursorIntegration.rootVariable}`);
+
+      const { baseUrl, received } = await startOrrery(t);
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: payloadFor(cursorIntegration, event),
+        env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+      });
+      assert.notEqual(result.cwd, root, `${event} must be exercised outside the Integration root`);
+      assert.equal(result.code, 0, `${event} (stderr: ${result.stderr})`);
+      assert.equal(result.stdout, "{}\n", `${event} stdout contract`);
+      assert.equal(received.length, 1, `${event} must report from the workspace root`);
+      assert.equal(assertPrivacy(received[0].body).event, cursorIntegration.events[event]);
+    }
+  });
+
+test("cursor subagent correlation is guarded on subagent_id so no child row is orphaned",
+  { timeout: 30_000 }, async (t) => {
+    for (const [event, guarded, fallback] of [
+      ["subagentStart", "child_started", "run_heartbeat"],
+      ["subagentStop", "child_ended", "run_heartbeat"],
+    ]) {
+      const [hook] = cursorHooks.filter((entry) => entry.event === event);
+      assert.ok(hook, `${event} must be declared in hooks.json`);
+
+      const correlated = await startOrrery(t);
+      const withId = await runHookCommand(t, hook.argv, {
+        stdin: payloadFor(cursorIntegration, event),
+        env: { ORRERY_URL: correlated.baseUrl, ORRERY_API_KEY: ENV_KEY },
+      });
+      assert.equal(withId.code, 0, event);
+      const sent = assertPrivacy(correlated.received[0].body);
+      assert.equal(sent.event, guarded, event);
+      assert.deepEqual(sent.runKey, { harness: "cursor", nativeSessionId: SESSION });
+      assert.equal(sent.agentId, "hook-contract-subagent-01");
+      assert.equal(sent.agentType, "explore");
+      assert.deepEqual(sent.child, { model: "contract-model-mini" });
+
+      // Cursor's documented subagentStop payload omits subagent_id. An anonymous
+      // child_ended would insert a duplicate ended row and leave the started
+      // child row active forever, so the event must degrade to a heartbeat.
+      for (const subagentId of [undefined, null, "", "   "]) {
+        const anonymous = await startOrrery(t);
+        const withoutId = await runHookCommand(t, hook.argv, {
+          stdin: payloadFor(cursorIntegration, event, { subagent_id: subagentId }),
+          env: { ORRERY_URL: anonymous.baseUrl, ORRERY_API_KEY: ENV_KEY },
+        });
+        assert.equal(withoutId.code, 0, `${event} ${JSON.stringify(subagentId)}`);
+        const degraded = assertPrivacy(anonymous.received[0].body);
+        assert.equal(degraded.event, fallback, `${event} subagent_id=${JSON.stringify(subagentId)}`);
+        assert.ok(!("agentId" in degraded), `${event} must not report an anonymous agentId`);
+        assert.ok(!("child" in degraded), `${event} must not report child attribution`);
+        assert.deepEqual(degraded.runKey, { harness: "cursor", nativeSessionId: SESSION });
+      }
+    }
+  });
+

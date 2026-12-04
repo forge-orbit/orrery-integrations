@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="orrery-cursor-logo-title">
+  <title id="orrery-cursor-logo-title">Orrery</title>
+  <rect x="0" y="0" width="128" height="128" rx="28" fill="#4338CA" />
+  <g fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round">
+    <ellipse cx="64" cy="64" rx="44" ry="20" transform="rotate(-24 64 64)" />
+    <ellipse cx="64" cy="64" rx="44" ry="20" transform="rotate(24 64 64)" stroke-opacity="0.6" />
+  </g>
+  <circle cx="64" cy="64" r="15" fill="#FFFFFF" />
+  <circle cx="103" cy="47" r="6" fill="#C7D2FE" />
+  <circle cx="25" cy="81" r="5" fill="#C7D2FE" />
+</svg>

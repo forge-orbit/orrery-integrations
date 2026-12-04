@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "orrery": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${CURSOR_PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]
+    }
+  }
+}
