@@ -12,7 +12,15 @@ const schedules = [
 ];
 const questionStatuses = ["open", "answered", "paused", "fallback_used"];
 const bools = [false, true];
+// `waitForInput` renews when the lease is due for renewal and when the expiry is
+// missing or unparseable, so both must attempt a fenced renewal.
+const leaseAges = ["fresh", "due", "missing"];
 const original = { id: "original-session", runId: "requested-run" };
+
+function leaseExpiresAt(leaseAge) {
+  if (leaseAge === "missing") return null;
+  return new Date(Date.now() + (leaseAge === "due" ? 30_000 : 240_000)).toISOString();
+}
 
 function scenarios() {
   const traces = new Map();
@@ -20,10 +28,10 @@ function scenarios() {
     for (const status of questionStatuses) {
       for (const ownQuestion of bools) {
         for (const stopRequested of bools) {
-          for (const renewalDue of bools) {
+          for (const leaseAge of leaseAges) {
             const issueId = `issue-${traces.size + 1}`;
             traces.set(issueId, {
-              issueId, replacement, status, ownQuestion, stopRequested, renewalDue,
+              issueId, replacement, status, ownQuestion, stopRequested, leaseAge,
               current: original, questionReads: 0, renewals: [], steps: [],
             });
           }
@@ -60,7 +68,7 @@ function dispatch(trace, tool, args) {
       const session = active ? {
         ...trace.current,
         stopRequested: trace.stopRequested,
-        leaseExpiresAt: new Date(Date.now() + (trace.renewalDue ? 30_000 : 240_000)).toISOString(),
+        leaseExpiresAt: leaseExpiresAt(trace.leaseAge),
       } : { ...original };
       return { structuredContent: { resume: { disposition: active ? "active" : "expired", session } } };
     }
@@ -133,13 +141,14 @@ async function check(adapter) {
     let fenced = 0;
     for (const trace of traces.values()) {
       const earlyReplacement = ["before question read", "before claim inspection"].includes(trace.replacement.at);
+      const renewalExpected = trace.leaseAge === "due" || trace.leaseAge === "missing";
       const shouldAttempt = trace.status === "open" && trace.ownQuestion &&
-        !trace.stopRequested && trace.renewalDue && !earlyReplacement;
+        !trace.stopRequested && renewalExpected && !earlyReplacement;
       const invalidRenewal = trace.renewals.some(({ supplied, accepted, target }) =>
         supplied !== original.id || (accepted && target !== original.id));
       if (trace.renewals.length !== Number(shouldAttempt) || invalidRenewal) {
         failures.push([
-          `${trace.issueId}: ${trace.replacement.at}, ${trace.replacement.owner}, ${trace.status}, own question=${trace.ownQuestion}, stop=${trace.stopRequested}, renewal due=${trace.renewalDue}`,
+          `${trace.issueId}: ${trace.replacement.at}, ${trace.replacement.owner}, ${trace.status}, own question=${trace.ownQuestion}, stop=${trace.stopRequested}, lease=${trace.leaseAge}`,
           ...trace.steps,
           `Expected ${Number(shouldAttempt)} renewal attempt with the original work-session ID.`,
         ].join("\n  "));
