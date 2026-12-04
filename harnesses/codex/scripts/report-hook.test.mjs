@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildReport, mapEvent, redact, SCHEMA } from "./report-hook.mjs";
+import { buildReport, endpoint, mapEvent, postReport, redact, SCHEMA } from "./report-hook.mjs";
 
 const HOOK_PATH = fileURLToPath(new URL("./report-hook.mjs", import.meta.url));
 
@@ -181,4 +181,62 @@ test("an unreachable server or malformed input never blocks the harness", async 
   const malformed = await runHook("not json", cleanEnv({ ORRERY_AGENT_KEY: "orr_ak_testsecret" }));
   assert.equal(malformed.code, 0);
   assert.equal(malformed.stdout, "");
+});
+
+test("endpoint requires an explicit valid HTTP(S) URL and preserves subpaths", () => {
+  assert.equal(endpoint(""), null);
+  assert.equal(endpoint(undefined), null);
+  assert.equal(
+    endpoint("https://orrery.example.com/subpath"),
+    "https://orrery.example.com/subpath/api/runs/hook",
+  );
+  assert.equal(endpoint("https://user:pass@orrery.example.com"), null);
+  assert.equal(endpoint("https://orrery.example.com?token=1"), null);
+  assert.equal(endpoint("ftp://orrery.example.com"), null);
+});
+
+test("unset ORRERY_URL never leaks an API key to an implicit localhost default", async () => {
+  const origFetch = globalThis.fetch;
+  let called = false;
+  globalThis.fetch = async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  };
+  const savedUrl = process.env.ORRERY_URL;
+  delete process.env.ORRERY_URL;
+  try {
+    const ok = await postReport(buildReport(hook()), { key: "orr_ak_live_secret" });
+    assert.equal(ok, false);
+    assert.equal(called, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (savedUrl !== undefined) process.env.ORRERY_URL = savedUrl;
+  }
+});
+
+test("a 302 redirect is refused without following and exits 0", async () => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/api/runs/hook") {
+      res.writeHead(302, { location: "/redirected" });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end();
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    const { port } = server.address();
+    const result = await runHook(
+      JSON.stringify(hook()),
+      cleanEnv({ ORRERY_URL: `http://127.0.0.1:${port}`, ORRERY_API_KEY: "orr_ak_testsecret" }),
+    );
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(seen, ["/api/runs/hook"]);
+  } finally {
+    await new Promise((done) => server.close(done));
+  }
 });

@@ -38,7 +38,10 @@ async function readKey() {
 }
 
 function mcpUrl() {
-  const base = process.env.ORRERY_URL?.trim() || "http://localhost:8080";
+  const base = process.env.ORRERY_URL?.trim();
+  if (!base) {
+    throw new BridgeError("Set ORRERY_URL for the Orrery plugin.");
+  }
   const url = URL.canParse(base) ? new URL(base) : null;
   if (!url || !["http:", "https:"].includes(url.protocol) ||
       url.username || url.password || url.search || url.hash) {
@@ -142,7 +145,8 @@ async function waitForInput(args, signal) {
   }
   if (resume.session.stopRequested) return toolResult({ question, stopRequested: true });
 
-  if (Date.parse(resume.session.leaseExpiresAt) - Date.now() < 120_000) {
+  const leaseExpiresAt = Date.parse(resume.session.leaseExpiresAt);
+  if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt - Date.now() < 120_000) {
     const { session } = await call("renew_claim", { issueId, sessionId }, signal);
     if (session.stopRequested) return toolResult({ question, stopRequested: true });
   }

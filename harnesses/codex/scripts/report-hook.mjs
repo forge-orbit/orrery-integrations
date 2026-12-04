@@ -103,9 +103,16 @@ export async function readKey() {
   }
 }
 
-function endpoint() {
-  const base = trimmedString(process.env.ORRERY_URL) ?? "http://localhost:8080";
-  return `${base.replace(/\/$/, "")}/api/runs/hook`;
+export function endpoint(base) {
+  const trimmed = trimmedString(base);
+  if (trimmed === null || !URL.canParse(trimmed)) return null;
+  const url = new URL(trimmed);
+  if (!["http:", "https:"].includes(url.protocol) ||
+      url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/api/runs/hook";
+  return url.href;
 }
 
 /**
@@ -113,16 +120,18 @@ function endpoint() {
  * block the conversation, and the key must never appear in an error we might emit.
  */
 export async function postReport(report, options = {}) {
+  const url = endpoint(options.baseUrl ?? process.env.ORRERY_URL);
   const key = options.key ?? (await readKey());
-  if (key === null) return false;
+  if (url === null || key === null) return false;
   const timeoutMs = options.timeoutMs ?? Number(process.env.ORRERY_HOOK_TIMEOUT_MS ?? 3000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(endpoint(), {
+    const response = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify(report),
+      redirect: "error",
       signal: controller.signal,
     });
     await response.text(); // consume the body so the connection is released

@@ -125,3 +125,59 @@ test("the installed wait tool renews only the matching claim and returns the inb
     assert.deepEqual(calls, ["list_issue_questions", "resume_work_session", "renew_claim", "list_issue_questions"]);
     assert.equal(result.result.structuredContent.question.answer, "green");
   });
+
+test("wait_for_input renews the claim when leaseExpiresAt is missing or unparseable",
+  { timeout: 10_000 }, async (t) => {
+    const calls = [];
+    const call = await withPlugin(t, "claude-code", (rpc) => {
+      const { name, arguments: args } = rpc.params;
+      calls.push(name);
+      let structuredContent;
+      if (name === "list_issue_questions") {
+        const answered = calls.includes("renew_claim");
+        structuredContent = {
+          questions: [
+            { id: "question", runId: "run", status: answered ? "answered" : "open", answer: answered ? "yes" : null },
+          ],
+        };
+      } else if (name === "resume_work_session") {
+        structuredContent = {
+          resume: {
+            disposition: "active",
+            session: { id: "session", leaseExpiresAt: null },
+          },
+        };
+      } else {
+        assert.equal(name, "renew_claim");
+        assert.equal(args.sessionId, "session");
+        structuredContent = { session: { id: "session", stopRequested: false } };
+      }
+      return { structuredContent };
+    }, { ORRERY_API_KEY: credential });
+
+    const result = await call("tools/call", {
+      name: "orrery_wait_for_input",
+      arguments: { issueId: "issue", questionId: "question", runId: "run", sessionId: "session" },
+    });
+    assert.deepEqual(calls, ["list_issue_questions", "resume_work_session", "renew_claim", "list_issue_questions"]);
+    assert.equal(result.result.structuredContent.question.answer, "yes");
+  });
+
+test("packaged MCP transport requires ORRERY_URL instead of defaulting to localhost",
+  { timeout: 10_000 }, async (t) => {
+    const root = fileURLToPath(new URL("../harnesses/codex/", import.meta.url));
+    const config = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")).mcpServers.orrery;
+    const child = spawn(config.command, config.args, {
+      cwd: join(root, config.cwd ?? "."),
+      env: { PATH: process.env.PATH, ORRERY_API_KEY: credential },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    t.after(() => child.kill());
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    const response = JSON.parse(line.value);
+    assert.equal(response.id, 1);
+    assert.match(response.error?.message ?? "", /Set ORRERY_URL/);
+  });

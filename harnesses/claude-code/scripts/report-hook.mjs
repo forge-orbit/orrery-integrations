@@ -82,6 +82,18 @@ function readHookInput() {
   }
 }
 
+export function hookEndpoint(base) {
+  const trimmed = text(base);
+  if (trimmed === null || !URL.canParse(trimmed)) return null;
+  const url = new URL(trimmed);
+  if (!["http:", "https:"].includes(url.protocol) ||
+      url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/api/runs/hook";
+  return url;
+}
+
 // The whole hook is best-effort. Any failure is swallowed and the hook exits 0, so an
 // unreachable or misconfigured Orrery never blocks Claude Code. Debug output contains
 // only the event name and the HTTP status — never the body, key, or transcript path.
@@ -89,18 +101,19 @@ export async function run(env = process.env, fetchImpl = fetch, stdin = readHook
   try {
     const payload = mapHookEvent(stdin());
     if (payload === null) return;
-    const base = text(env.ORRERY_URL);
+    const url = hookEndpoint(env.ORRERY_URL);
     const key = await apiKey(env);
-    if (base === null || key === null) return; // not configured: still a valid no-op hook
+    if (url === null || key === null) return; // not configured: still a valid no-op hook
 
     const timeout = Number(env.ORRERY_HOOK_TIMEOUT_MS ?? "2000");
-    const response = await fetchImpl(new URL("/api/runs/hook", base), {
+    const response = await fetchImpl(url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${key}`,
       },
       body: JSON.stringify(payload),
+      redirect: "error",
       signal: AbortSignal.timeout(Number.isFinite(timeout) ? timeout : 2000),
     });
     if (env.ORRERY_HOOK_DEBUG === "1") {
