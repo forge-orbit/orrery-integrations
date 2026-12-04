@@ -32,8 +32,7 @@ export const HARNESS = "cursor";
 
 // Cursor hook event -> Orrery run event. Session boundaries start and end the
 // run; prompt, tool, and stop events are point-in-time observations
-// (heartbeats), never leases. Subagent events are resolved separately below so
-// they can be guarded on `subagent_id`.
+// (heartbeats), never leases.
 const EVENT_MAP = {
   sessionStart: "run_started",
   sessionEnd: "run_ended",
@@ -44,32 +43,21 @@ const EVENT_MAP = {
   stop: "run_heartbeat",
 };
 
-const SUBAGENT_EVENTS = new Set(["subagentStart", "subagentStop"]);
-
-/** True when the payload describes a delegated subagent rather than the parent run. */
-function isSubagentEvent(hook) {
-  const name = trimmed(hook?.hook_event_name);
-  return name !== null && SUBAGENT_EVENTS.has(name);
-}
-
 /**
  * Map a raw Cursor hook event name to a RunEventType, or null when the event is
  * ignored.
  *
- * Cursor documents `subagent_id` on `subagentStart` only, and Orrery treats a
+ * Subagent classification lives here so it happens in exactly one place. Cursor
+ * documents `subagent_id` on `subagentStart` only, and Orrery treats a
  * `child_ended` with `agentId: null` as anonymous: it inserts a duplicate ended
- * row and leaves the started child row active forever. So child events are only
- * emitted when a non-empty `subagent_id` is present; otherwise the event
- * degrades to a heartbeat on the parent run.
+ * row and leaves the started child row active forever. A subagent event without
+ * a non-empty `subagent_id` therefore degrades to a heartbeat on the parent run.
  */
 export function mapEvent(hook) {
   const name = trimmed(hook?.hook_event_name) ?? "";
-  if (name === "subagentStart") {
-    return trimmed(hook?.subagent_id) === null ? "run_heartbeat" : "child_started";
-  }
-  if (name === "subagentStop") {
-    return trimmed(hook?.subagent_id) === null ? "run_heartbeat" : "child_ended";
-  }
+  const agentId = trimmed(hook?.subagent_id);
+  if (name === "subagentStart") return agentId === null ? "run_heartbeat" : "child_started";
+  if (name === "subagentStop") return agentId === null ? "run_heartbeat" : "child_ended";
   return EVENT_MAP[name] ?? null;
 }
 
@@ -81,8 +69,9 @@ export function mapEvent(hook) {
  * Only an allowlist of fields is read: conversation/session ids, `model_id` /
  * `model`, `cursor_version`, and the subagent attribution fields. `prompt`,
  * `transcript_path`, `tool_input`, `tool_output`, `agent_transcript_path`,
- * `text`, and `summary` are deliberately never read: private conversation
- * content stays on the machine.
+ * `text`, `summary`, and `subagent_model` are deliberately never read: private
+ * conversation content stays on the machine, and the report carries only the
+ * `orrery.run.hook.v1` fields.
  *
  * Absent or blank metadata becomes null; the server stores null and the UI
  * shows `unknown`. Never synthesise a model from a display name or another run.
@@ -91,10 +80,11 @@ export function buildReport(hook, options = {}) {
   if (hook === null || typeof hook !== "object" || Array.isArray(hook)) return null;
   const event = mapEvent(hook);
   if (event === null) return null;
+  const isChild = event === "child_started" || event === "child_ended";
 
   // A subagent reports against its parent conversation; `session_id` is not part
-  // of the subagent payloads, so it is only consulted for parent-run events.
-  const nativeSessionId = isSubagentEvent(hook)
+  // of Cursor's subagent payloads, so it is only consulted for parent-run events.
+  const nativeSessionId = isChild
     ? trimmed(hook.parent_conversation_id) ?? trimmed(hook.conversation_id)
     : trimmed(hook.parent_conversation_id) ?? trimmed(hook.conversation_id) ?? trimmed(hook.session_id);
   if (nativeSessionId === null) return null;
@@ -108,11 +98,9 @@ export function buildReport(hook, options = {}) {
     at: options.at ?? new Date().toISOString(),
   };
 
-  if (event === "child_started" || event === "child_ended") {
+  if (isChild) {
     report.agentId = trimmed(hook.subagent_id);
     report.agentType = trimmed(hook.subagent_type);
-    const childModel = trimmed(hook.subagent_model);
-    if (childModel !== null) report.child = { model: childModel };
   }
   return report;
 }

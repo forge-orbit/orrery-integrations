@@ -21,10 +21,17 @@ const hook = (overrides = {}) => ({
   ...overrides,
 });
 
+/** The only variables a child process may inherit; everything else is explicit. */
+const ENV_BASELINE = Object.freeze(["PATH", "HOME", "USERPROFILE", "SystemRoot"]);
+
+/**
+ * Build a child environment from the minimal baseline plus explicit overrides.
+ * Ambient ORRERY_*, XDG_CONFIG_HOME, and APPDATA must never leak into a test.
+ */
 function cleanEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("ORRERY_") || key === "CURSOR_VERSION") delete env[key];
+  const env = {};
+  for (const name of ENV_BASELINE) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   return { ...env, ...overrides };
 }
@@ -96,7 +103,7 @@ test("a subagent start correlates on the parent conversation and carries child a
   assert.deepEqual(started.runKey, { harness: "cursor", nativeSessionId: "parent-01" });
   assert.equal(started.agentId, "sub-01");
   assert.equal(started.agentType, "explore");
-  assert.deepEqual(started.child, { model: "grok-code-mini" });
+  assert.ok(!("child" in started), "the report carries only orrery.run.hook.v1 fields");
 
   const stopped = buildReport(hook({
     hook_event_name: "subagentStop",
@@ -107,7 +114,6 @@ test("a subagent start correlates on the parent conversation and carries child a
   assert.equal(stopped.event, "child_ended");
   assert.equal(stopped.agentId, "sub-01");
   assert.equal(stopped.agentType, "explore");
-  assert.ok(!("child" in stopped), "child.model is only reported when subagent_model is present");
 });
 
 test("a subagent event without subagent_id degrades to a heartbeat on the parent run", () => {
@@ -121,7 +127,6 @@ test("a subagent event without subagent_id degrades to a heartbeat on the parent
       }));
       assert.equal(report.event, "run_heartbeat", `${name} subagent_id=${JSON.stringify(subagentId)}`);
       assert.ok(!("agentId" in report), "an anonymous child_ended would orphan the started child row");
-      assert.ok(!("child" in report));
     }
   }
 });
@@ -276,22 +281,18 @@ test("endpoint requires an explicit valid HTTP(S) URL and preserves subpaths", (
 });
 
 test("unset ORRERY_URL never leaks an API key to an implicit localhost default", async () => {
-  const origFetch = globalThis.fetch;
   let called = false;
-  globalThis.fetch = async () => {
+  const fetchImpl = async () => {
     called = true;
     return new Response("{}", { status: 200 });
   };
-  const savedUrl = process.env.ORRERY_URL;
-  delete process.env.ORRERY_URL;
-  try {
-    const ok = await postReport(buildReport(hook()), { key: "orr_ak_live_secret" });
-    assert.equal(ok, false);
-    assert.equal(called, false);
-  } finally {
-    globalThis.fetch = origFetch;
-    if (savedUrl !== undefined) process.env.ORRERY_URL = savedUrl;
-  }
+  const ok = await postReport(buildReport(hook()), {
+    key: "orr_ak_live_secret",
+    env: {},
+    fetchImpl,
+  });
+  assert.equal(ok, false);
+  assert.equal(called, false);
 });
 
 test("a 302 redirect is refused without following and exits 0", async () => {

@@ -19,7 +19,7 @@ const SESSION = "hook-contract-session-01";
 
 /** Fields a harness may legitimately send; nothing else may reach Orrery. */
 const ALLOWED_BODY_KEYS = new Set([
-  "schema", "event", "runKey", "runId", "model", "harnessVersion", "agentId", "agentType", "child", "at",
+  "schema", "event", "runKey", "runId", "model", "harnessVersion", "agentId", "agentType", "at",
 ]);
 const ALLOWED_RUN_KEY_KEYS = new Set(["harness", "nativeSessionId"]);
 
@@ -41,6 +41,7 @@ const INTEGRATIONS = [
   {
     id: "claude-code",
     rootVariable: "${CLAUDE_PLUGIN_ROOT}",
+    hookSchema: "nested",
     startEvent: "SessionStart",
     permissionEvents: ["PreToolUse"],
     events: {
@@ -56,6 +57,7 @@ const INTEGRATIONS = [
   {
     id: "codex",
     rootVariable: "${PLUGIN_ROOT}",
+    hookSchema: "nested",
     startEvent: "SessionStart",
     permissionEvents: ["PreToolUse"],
     events: {
@@ -71,6 +73,7 @@ const INTEGRATIONS = [
   {
     id: "cursor",
     rootVariable: "${CURSOR_PLUGIN_ROOT}",
+    hookSchema: "flat",
     startEvent: "sessionStart",
     // Cursor fails closed on these two: invalid or empty stdout blocks the action.
     permissionEvents: ["preToolUse", "subagentStart"],
@@ -134,12 +137,16 @@ function tokenize(command) {
 async function declaredHooks(integration) {
   const root = harnessRoot(integration.id);
   const config = JSON.parse(await readFile(join(root, "hooks", "hooks.json"), "utf8"));
+  assert.ok(
+    config.hooks !== null && typeof config.hooks === "object" && !Array.isArray(config.hooks),
+    `${integration.id} hooks.json must declare a hooks object`,
+  );
   const declared = [];
-  for (const [event, groups] of Object.entries(config.hooks)) {
-    for (const group of groups) {
-      for (const hook of group.hooks) {
-        assert.equal(hook.type, "command", `${integration.id} ${event} must be a command hook`);
-        const tokens = tokenize(hook.command).map((token) =>
+  for (const [event, entries] of Object.entries(config.hooks)) {
+    assert.ok(Array.isArray(entries) && entries.length > 0, `${integration.id} ${event} must be a non-empty array`);
+    for (const entry of entries) {
+      for (const command of commandsOf(integration, event, entry)) {
+        const tokens = tokenize(command).map((token) =>
           token.replaceAll(integration.rootVariable, root));
         assert.ok(tokens.some((token) => token.endsWith("/scripts/report-hook.mjs")),
           `${integration.id} ${event} must invoke scripts/report-hook.mjs`);
@@ -148,6 +155,36 @@ async function declaredHooks(integration) {
     }
   }
   return declared;
+}
+
+/**
+ * The command strings one declared hook entry contributes, enforcing the
+ * Harness's real schema.
+ *
+ * Cursor's Grok Build plugin schema is flat: `event: [{ command, matcher? }]`.
+ * Claude Code and Codex nest commands in named groups:
+ * `event: [{ matcher?, hooks: [{ type: "command", command }] }]`. A Cursor
+ * plugin carrying the nested wrapper parses as zero hooks at install time, so
+ * the wrong shape must fail here rather than silently disable reporting.
+ */
+function commandsOf(integration, event, entry) {
+  assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry),
+    `${integration.id} ${event} entries must be objects`);
+  if (integration.hookSchema === "flat") {
+    assert.ok(!Object.hasOwn(entry, "hooks"),
+      `${integration.id} ${event} must not use the nested { hooks: [...] } wrapper`);
+    assert.equal(typeof entry.command, "string",
+      `${integration.id} ${event} must declare a flat "command"`);
+    assert.ok(!Object.hasOwn(entry, "type"),
+      `${integration.id} ${event} must not declare a Claude Code "type" field`);
+    return [entry.command];
+  }
+  assert.ok(Array.isArray(entry.hooks) && entry.hooks.length > 0,
+    `${integration.id} ${event} must nest commands in { hooks: [...] }`);
+  for (const hook of entry.hooks) {
+    assert.equal(hook.type, "command", `${integration.id} ${event} must be a command hook`);
+  }
+  return entry.hooks.map((hook) => hook.command);
 }
 
 /** The stdout mode a manifest command declares, or `none` when it declares none. */
@@ -297,9 +334,6 @@ function assertPrivacy(body) {
   }
   for (const key of Object.keys(sent.runKey)) {
     assert.ok(ALLOWED_RUN_KEY_KEYS.has(key), `unexpected runKey field ${key}`);
-  }
-  if (sent.child !== undefined) {
-    assert.deepEqual(Object.keys(sent.child), ["model"], "child may only carry a model");
   }
   for (const marker of FORBIDDEN_MARKERS) {
     assert.ok(!body.includes(marker), `${marker} leaked into the request body`);
@@ -560,6 +594,21 @@ test("an unknown stdout mode falls back to writing nothing", { timeout: 10_000 }
 const cursorIntegration = INTEGRATIONS.find((entry) => entry.id === "cursor");
 const cursorHooks = await declaredHooks(cursorIntegration);
 
+test("cursor hooks.json uses Cursor's flat plugin schema, not the nested Claude Code wrapper",
+  { timeout: 10_000 }, async () => {
+    const root = harnessRoot("cursor");
+    const config = JSON.parse(await readFile(join(root, "hooks", "hooks.json"), "utf8"));
+    assert.deepEqual(Object.keys(config), ["hooks"], "Cursor hook config declares only a hooks object");
+    for (const [event, entries] of Object.entries(config.hooks)) {
+      assert.ok(Array.isArray(entries) && entries.length > 0, `${event} must be a non-empty array`);
+      for (const entry of entries) {
+        assert.equal(typeof entry.command, "string", `${event} must be a flat command entry`);
+        assert.ok(!Object.hasOwn(entry, "hooks"), `${event} must not nest commands in a { hooks } wrapper`);
+        assert.ok(!Object.hasOwn(entry, "type"), `${event} must not declare a Claude Code "type" field`);
+      }
+    }
+  });
+
 test("cursor permission hooks always emit {\"permission\":\"allow\"}, even on empty or malformed stdin",
   { timeout: 20_000 }, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "orrery-cursor-permission-"));
@@ -642,7 +691,7 @@ test("cursor subagent correlation is guarded on subagent_id so no child row is o
       assert.deepEqual(sent.runKey, { harness: "cursor", nativeSessionId: SESSION });
       assert.equal(sent.agentId, "hook-contract-subagent-01");
       assert.equal(sent.agentType, "explore");
-      assert.deepEqual(sent.child, { model: "contract-model-mini" });
+      assert.ok(!("child" in sent), "the report carries only orrery.run.hook.v1 fields");
 
       // Cursor's documented subagentStop payload omits subagent_id. An anonymous
       // child_ended would insert a duplicate ended row and leave the started
@@ -657,7 +706,6 @@ test("cursor subagent correlation is guarded on subagent_id so no child row is o
         const degraded = assertPrivacy(anonymous.received[0].body);
         assert.equal(degraded.event, fallback, `${event} subagent_id=${JSON.stringify(subagentId)}`);
         assert.ok(!("agentId" in degraded), `${event} must not report an anonymous agentId`);
-        assert.ok(!("child" in degraded), `${event} must not report child attribution`);
         assert.deepEqual(degraded.runKey, { harness: "cursor", nativeSessionId: SESSION });
       }
     }

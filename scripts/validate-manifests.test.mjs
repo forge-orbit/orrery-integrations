@@ -22,24 +22,53 @@ function readText(relPath) {
   return readFileSync(full, "utf8");
 }
 
-function assertHookCommands(entrySource, rootVariable) {
-  const hooks = readJson(`${entrySource}/hooks/hooks.json`);
-  assert.ok(hooks.hooks && Object.keys(hooks.hooks).length > 0, "expected hooks entries");
-  for (const [eventName, groups] of Object.entries(hooks.hooks)) {
-    for (const group of groups) {
-      for (const hook of group.hooks) {
+/**
+ * Collect every command declared in a Bridge Integration's real hooks config,
+ * enforcing that Harness's own schema.
+ *
+ * Cursor's Grok Build plugin schema is flat: `event: [{ command, matcher? }]`.
+ * Claude Code and Codex nest commands in named groups:
+ * `event: [{ matcher?, hooks: [{ type: "command", command }] }]`. A Cursor
+ * plugin that ships the nested wrapper parses as zero hooks at install time.
+ */
+function declaredHookCommands(entrySource, schema = "nested") {
+  const config = readJson(`${entrySource}/hooks/hooks.json`);
+  assert.ok(config.hooks && Object.keys(config.hooks).length > 0, "expected hooks entries");
+  const commands = [];
+  for (const [eventName, entries] of Object.entries(config.hooks)) {
+    assert.ok(Array.isArray(entries) && entries.length > 0, `${eventName} must be a non-empty array`);
+    for (const entry of entries) {
+      assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry),
+        `${eventName} entries must be objects`);
+      if (schema === "flat") {
+        assert.ok(!Object.hasOwn(entry, "hooks"),
+          `${eventName} must not use the nested { hooks: [...] } wrapper Cursor does not read`);
+        assert.equal(typeof entry.command, "string", `${eventName} must declare a flat "command"`);
+        commands.push({ eventName, command: entry.command });
+        continue;
+      }
+      assert.ok(Array.isArray(entry.hooks) && entry.hooks.length > 0,
+        `${eventName} must nest commands in { hooks: [...] }`);
+      for (const hook of entry.hooks) {
         assert.equal(hook.type, "command", `${eventName} hook must be a command`);
-        assert.ok(
-          hook.command.includes(`${rootVariable}/scripts/report-hook.mjs`),
-          `${eventName} hook must reference ${rootVariable}/scripts/report-hook.mjs`,
-        );
-        assert.match(
-          hook.command,
-          /--stdout=(none|empty-json|permission-allow|decision-allow)\b/,
-          `${eventName} hook must declare an explicit stdout mode`,
-        );
+        commands.push({ eventName, command: hook.command });
       }
     }
+  }
+  return commands;
+}
+
+function assertHookCommands(entrySource, rootVariable, schema = "nested") {
+  for (const { eventName, command } of declaredHookCommands(entrySource, schema)) {
+    assert.ok(
+      command.includes(`${rootVariable}/scripts/report-hook.mjs`),
+      `${eventName} hook must reference ${rootVariable}/scripts/report-hook.mjs`,
+    );
+    assert.match(
+      command,
+      /--stdout=(none|empty-json|permission-allow|decision-allow)\b/,
+      `${eventName} hook must declare an explicit stdout mode`,
+    );
   }
   assert.ok(existsSync(resolve(ROOT, entrySource, "scripts/report-hook.mjs")));
 }
@@ -106,7 +135,7 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
   }
 });
 
-test("Cursor marketplace and plugin manifests are valid and consistent", () => {
+test("Cursor Bridge Integration manifests are valid and consistent", () => {
   const marketplace = readJson(".cursor-plugin/marketplace.json");
   assert.equal(marketplace.name, "forge-orbit");
   assert.match(marketplace.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "a marketplace name must be kebab-case");
@@ -149,11 +178,14 @@ test("Cursor marketplace and plugin manifests are valid and consistent", () => {
     assert.equal(server.command, "node");
     assert.deepEqual(server.args, ["${CURSOR_PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
 
-    assertHookCommands(entry.source, "${CURSOR_PLUGIN_ROOT}");
+    assertHookCommands(entry.source, "${CURSOR_PLUGIN_ROOT}", "flat");
 
     // Cursor uses camelCase Agents Window event names, and its permission hooks
     // fail closed on invalid or empty stdout, so the allow mode is mandatory.
-    const hooks = readJson(`${entry.source}/hooks/hooks.json`).hooks;
+    const hooksConfig = readJson(`${entry.source}/hooks/hooks.json`);
+    assert.deepEqual(Object.keys(hooksConfig), ["hooks"],
+      "Cursor's hook config declares only a hooks object");
+    const hooks = hooksConfig.hooks;
     assert.deepEqual(Object.keys(hooks).toSorted(), [
       "beforeSubmitPrompt",
       "postToolUse",
@@ -166,26 +198,36 @@ test("Cursor marketplace and plugin manifests are valid and consistent", () => {
       "subagentStop",
     ]);
     const permissionEvents = new Set(["preToolUse", "subagentStart"]);
-    for (const [event, groups] of Object.entries(hooks)) {
+    for (const [event, entries] of Object.entries(hooks)) {
       assert.match(event, /^[a-z][A-Za-z]*$/, `${event} must be a camelCase Cursor event name`);
       const expected = permissionEvents.has(event) ? "permission-allow" : "empty-json";
-      for (const group of groups) {
-        for (const hook of group.hooks) {
-          assert.ok(
-            hook.command.includes(`--stdout=${expected}`),
-            `${event} must pass --stdout=${expected}`,
-          );
-          assert.ok(
-            hook.command.includes("${CURSOR_PLUGIN_ROOT}/scripts/report-hook.mjs"),
-            `${event} must resolve the script through the plugin root so a workspace-root cwd still works`,
-          );
-        }
+      for (const entry of entries) {
+        assert.equal(typeof entry.command, "string", `${event} must be a flat command entry`);
+        assert.ok(!Object.hasOwn(entry, "hooks"),
+          `${event} must not use the nested { hooks: [...] } wrapper Cursor does not read`);
+        assert.ok(!Object.hasOwn(entry, "type"),
+          `${event} must not declare Claude Code's "type" field`);
+        assert.ok(
+          entry.command.includes(`--stdout=${expected}`),
+          `${event} must pass --stdout=${expected}`,
+        );
+        assert.ok(
+          entry.command.includes("${CURSOR_PLUGIN_ROOT}/scripts/report-hook.mjs"),
+          `${event} must resolve the script through the plugin root so a workspace-root cwd still works`,
+        );
       }
     }
+
+    // The README is the Marketplace onboarding surface, so it must cover the
+    // Credential Source fallback and Cursor's surface limitations.
+    const readme = readText(`${entry.source}/README.md`);
+    assert.match(readme, /config\.json/, "the README must document the config.json Credential Source");
+    assert.match(readme, /Cloud Agents/, "the README must document the Cloud Agents limitation");
+    assert.match(readme, /Terminal UI/, "the README must document Terminal UI compatibility");
   }
 });
 
-test("every installable package carries the same MCP transport", async () => {
+test("every Bridge Integration carries the same MCP transport", async () => {
   const script = "scripts/mcp-stdio.mjs";
   const ids = await bridgeIntegrations();
   assert.ok(ids.length >= 3, "expected at least three Bridge Integrations");
