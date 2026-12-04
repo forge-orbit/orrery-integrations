@@ -198,12 +198,16 @@ node .agents/skills/verify-inbox-claim/scripts/check.mjs
 
 The checker requires 432 traces per Bridge Integration and per synced `shared/inbox-wait.mjs` (including every In-Process Integration copy). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
-Run the fresh-install smoke test before releasing. It needs Codex and Claude Code CLI sign-in, a disposable Orrery instance with a scoped agent key, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package into a temporary marketplace, drives real MCP and inbox calls, checks lifecycle reporting, and removes the temporary installs.
+Run the fresh-install smoke test before releasing. It needs the Codex and Claude Code CLIs signed in, a disposable Orrery instance with a scoped agent key file, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package through its own CLI, drives real MCP and inbox calls across Codex, Claude Code, Antigravity, Cursor, Devin, Gemini CLI, and Devin Cloud, checks lifecycle reporting, and removes the temporary installs. Antigravity, Devin, Gemini CLI, and Cursor Agent are optional: a missing or signed-out CLI is reported as `blocked`, while the installed bridges that are available still run.
 
 ```sh
+export ORRERY_URL=http://localhost:PORT
+export ORRERY_API_KEY_FILE=/path/to/scoped-agent.key
 export ORRERY_SMOKE_HUMAN_FILE=/path/to/disposable/human.json
 pnpm run smoke:installed WORKSPACE_ID PROJECT_ID
 ```
+
+The `Installed-package coverage` table records each dimension as `pass`, `registration`, `artifact`, `manifest`, or `explicit`. The last four are evidence levels used when a provider quota, account policy, or missing login blocks the model path; they are not install failures.
 
 ## License
 

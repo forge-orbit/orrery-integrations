@@ -67,8 +67,13 @@ case "$mode" in
       if [[ -n "$(git -C "$root" status --porcelain)" ]]; then printf 'integrations tree dirty\n'; fi
       if [[ -n "$(git -C "$orrery" status --porcelain)" ]]; then printf 'orrery tree dirty\n'; fi
       node --version
-      codex --version
-      claude --version
+      for command in codex claude antigravity devin gemini cursor-agent; do
+        if command -v "$command" >/dev/null 2>&1; then
+          printf '%s %s\n' "$command" "$("$command" --version 2>/dev/null | head -1)"
+        else
+          printf '%s missing\n' "$command"
+        fi
+      done
     } > "$state/evidence/versions.txt"
     printf 'Seeded Orrery and Mailpit.\n'
     ;;
@@ -87,9 +92,43 @@ case "$mode" in
       {
         "$launcher" doctor "$upstream"
         node "$here/fixture.mjs" doctor "$state" "$upstream"
-        codex login status >/dev/null 2>&1
-        claude auth status >/dev/null 2>&1
-        printf 'ok    both CLI logins\n'
+        if codex login status >/dev/null 2>&1; then
+          printf 'ok    Codex login\n'
+        else
+          printf 'FAIL  Codex login\n'
+          false
+        fi
+        if claude auth status >/dev/null 2>&1; then
+          printf 'ok    Claude Code login\n'
+        else
+          printf 'FAIL  Claude Code login\n'
+          false
+        fi
+        if command -v antigravity >/dev/null 2>&1; then
+          printf 'ok    Antigravity CLI %s\n' "$(antigravity --version)"
+        else
+          printf 'blocked Antigravity CLI (not installed)\n'
+        fi
+        if command -v devin >/dev/null 2>&1 && devin auth status >/dev/null 2>&1; then
+          printf 'ok    Devin CLI %s\n' "$(devin --version)"
+        else
+          printf 'blocked Devin CLI (missing or signed out)\n'
+        fi
+        if command -v gemini >/dev/null 2>&1; then
+          printf 'ok    Gemini CLI %s\n' "$(gemini --version)"
+        else
+          printf 'blocked Gemini CLI (not installed)\n'
+        fi
+        if command -v cursor-agent >/dev/null 2>&1; then
+          cursor_status="$(cursor-agent status 2>&1 || true)"
+          if [[ "$cursor_status" == *"Not logged in"* ]]; then
+            printf 'blocked Cursor Agent (signed out)\n'
+          else
+            printf 'ok    Cursor Agent %s\n' "$(cursor-agent --version)"
+          fi
+        else
+          printf 'blocked Cursor Agent (not installed)\n'
+        fi
       } | tee "$state/evidence/doctor.log"
     else
       mapfile -t fixture < "$state/fixture"

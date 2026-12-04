@@ -735,6 +735,15 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
   assert.deepEqual(Object.keys(readJson("package.json")).includes("devDependencies"), false);
 });
 
+test("the installed-package verification names every shipped Integration", () => {
+  const coverage = readText(".agents/skills/verify-orrery-integrations/features/README.md");
+  const smoke = readText("scripts/smoke-installed.mjs");
+  for (const id of [...ALL_BRIDGE_INTEGRATIONS, "devin-cloud"]) {
+    assert.match(coverage, new RegExp(`\`${id}\``), `${id} must appear in the installed-package coverage matrix`);
+    assert.ok(smoke.includes(`"${id}"`), `${id} must be exercised by scripts/smoke-installed.mjs`);
+  }
+});
+
 test("the test script covers every test file in the repository", () => {
   const { scripts } = readJson("package.json");
   assert.ok(scripts.test.includes("'harnesses/*/scripts/*.test.mjs'"));
