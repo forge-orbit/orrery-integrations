@@ -31,6 +31,12 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SHARED_DIR = join(ROOT, "shared");
 const HARNESSES_DIR = join(ROOT, "harnesses");
 
+/** True when `harnesses/<id>` ships a `scripts/report-hook.mjs` bridge entrypoint. */
+export async function isBridgeIntegration(harnessesDir, id) {
+  const files = await readdir(join(harnessesDir, id, "scripts")).catch(() => []);
+  return files.includes("report-hook.mjs");
+}
+
 /**
  * Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime.
  * Pass `harnessesDir` to inspect a fixture tree instead of this repository.
@@ -40,56 +46,73 @@ export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const scripts = join(harnessesDir, entry.name, "scripts");
-    const files = await readdir(scripts).catch(() => []);
-    if (files.includes("report-hook.mjs")) ids.push(entry.name);
+    if (await isBridgeIntegration(harnessesDir, entry.name)) ids.push(entry.name);
   }
   return ids.toSorted();
 }
 
 /**
- * Every `harnesses/<id>` In-Process Integration: a standalone package with a
- * `package.json` and a `src/` directory, and no `scripts/report-hook.mjs`
- * bridge entrypoint. Pass `harnessesDir` to inspect a fixture tree.
+ * True when `harnesses/<id>` is a standalone package with a `package.json` and
+ * a `src/` directory, and no `scripts/report-hook.mjs` bridge entrypoint.
+ */
+export async function isInProcessIntegration(harnessesDir, id) {
+  const directory = join(harnessesDir, id);
+  const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  if (!files.some((file) => file.isFile() && file.name === "package.json")) return false;
+  if (!files.some((file) => file.isDirectory() && file.name === "src")) return false;
+  return !(await isBridgeIntegration(harnessesDir, id));
+}
+
+/**
+ * Every `harnesses/<id>` In-Process Integration. Pass `harnessesDir` to inspect
+ * a fixture tree.
  */
 export async function inProcessIntegrations(harnessesDir = HARNESSES_DIR) {
   const entries = await readdir(harnessesDir, { withFileTypes: true });
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const directory = join(harnessesDir, entry.name);
-    const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
-    if (!files.some((file) => file.isFile() && file.name === "package.json")) continue;
-    if (!files.some((file) => file.isDirectory() && file.name === "src")) continue;
-    const scripts = await readdir(join(directory, "scripts")).catch(() => []);
-    if (scripts.includes("report-hook.mjs")) continue;
-    ids.push(entry.name);
+    if (await isInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
   }
   return ids.toSorted();
 }
 
-async function copyModules({ target, modules, written }) {
+async function copyModules({ rootDir, sharedDir, target, modules, written }) {
   await mkdir(target, { recursive: true });
   for (const name of modules) {
-    const source = join(SHARED_DIR, name);
+    const source = join(sharedDir, name);
     await readFile(source); // fail loudly when a canonical module is missing
     await copyFile(source, join(target, name));
-    written.push(relative(ROOT, join(target, name)).split(sep).join("/"));
+    written.push(relative(rootDir, join(target, name)).split(sep).join("/"));
   }
 }
 
-export async function syncShared() {
+/**
+ * Sync both runtime tiers. Pass `rootDir`, `sharedDir`, and `harnessesDir` to
+ * exercise a disposable fixture tree instead of this repository.
+ *
+ * @param {{ rootDir?: string, sharedDir?: string, harnessesDir?: string }} [options]
+ */
+export async function syncShared({
+  rootDir = ROOT,
+  sharedDir = join(rootDir, "shared"),
+  harnessesDir = join(rootDir, "harnesses"),
+} = {}) {
   const written = [];
-  for (const id of await bridgeIntegrations()) {
+  for (const id of await bridgeIntegrations(harnessesDir)) {
     await copyModules({
-      target: join(HARNESSES_DIR, id, "scripts"),
+      rootDir,
+      sharedDir,
+      target: join(harnessesDir, id, "scripts"),
       modules: SHARED_MODULES,
       written,
     });
   }
-  for (const id of await inProcessIntegrations()) {
+  for (const id of await inProcessIntegrations(harnessesDir)) {
     await copyModules({
-      target: join(HARNESSES_DIR, id, "src", "shared"),
+      rootDir,
+      sharedDir,
+      target: join(harnessesDir, id, "src", "shared"),
       modules: IN_PROCESS_SHARED_MODULES,
       written,
     });

@@ -517,7 +517,7 @@ test("deliverReport posts a report with explicit credentials and refuses redirec
   assert.ok(requests[0].init.signal instanceof AbortSignal);
 });
 
-test("deliverReport resolves injected credentials from an explicit env and never throws", async () => {
+test("deliverReport resolves injected credentials from an explicit env", async () => {
   const env = { ORRERY_URL: "https://orrery.example.test/reverse", ORRERY_API_KEY: "env-key" };
   const requests = [];
   const accepted = await deliverReport({ event: "run_heartbeat" }, {
@@ -534,22 +534,106 @@ test("deliverReport resolves injected credentials from an explicit env and never
   });
   assert.equal(accepted, true);
   assert.equal(requests[0].url.href, "https://orrery.example.test/reverse/api/runs/hook");
+});
 
-  const failures = [
-    { fetchImpl: async () => new Response("nope", { status: 500 }) },
-    { fetchImpl: async () => { throw new Error("network down"); } },
-    { resolveCredentialsImpl: async () => { throw new Error("no credentials"); } },
-    { credentials: {} },
-    { credentials: { url: "https://orrery.example.test", key: "" } },
+test("deliverReport reaches HTTP-error and network-error branches with one fetch and never throws", async () => {
+  const httpCalls = [];
+  const rejected = await deliverReport({ event: "run_started" }, {
+    credentials: { url: "https://orrery.example.test", key: "secret-key" },
+    env: {},
+    timeoutMs: 250,
+    fetchImpl: async (url, init) => {
+      httpCalls.push({ url, init });
+      return new Response("nope", { status: 500 });
+    },
+  });
+  assert.equal(rejected, false);
+  assert.equal(httpCalls.length, 1, "the HTTP 500 branch must issue exactly one fetch");
+
+  let networkCalls = 0;
+  const failed = await deliverReport({ event: "run_started" }, {
+    credentials: { url: "https://orrery.example.test", key: "secret-key" },
+    env: {},
+    timeoutMs: 250,
+    fetchImpl: async () => {
+      networkCalls += 1;
+      throw new Error("network down");
+    },
+  });
+  assert.equal(failed, false);
+  assert.equal(networkCalls, 1, "the network-throw branch must issue exactly one fetch");
+});
+
+test("deliverReport refuses invalid explicit credentials without fetching", async () => {
+  const invalid = [
+    { url: "ftp://orrery.example.test", key: "secret-key" },
+    { url: "https://user:pass@orrery.example.test", key: "secret-key" },
+    { url: "https://orrery.example.test?token=1", key: "secret-key" },
+    { url: "https://orrery.example.test#fragment", key: "secret-key" },
+    { url: "not a url", key: "secret-key" },
+    { url: 42, key: "secret-key" },
+    { url: "https://orrery.example.test", key: "   " },
+    { url: "https://orrery.example.test", key: "" },
   ];
-  for (const options of failures) {
-    assert.equal(await deliverReport({ event: "run_started" }, options), false);
+  for (const credentials of invalid) {
+    let calls = 0;
+    assert.equal(await deliverReport({ event: "run_started" }, {
+      credentials,
+      env: {},
+      timeoutMs: 250,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response("", { status: 200 });
+      },
+    }), false, JSON.stringify(credentials));
+    assert.equal(calls, 0, `invalid credentials must not fetch: ${JSON.stringify(credentials)}`);
   }
 
+  let resolveCalls = 0;
+  assert.equal(await deliverReport({ event: "run_started" }, {
+    env: {},
+    resolveCredentialsImpl: async () => {
+      resolveCalls += 1;
+      throw new Error("no credentials");
+    },
+    fetchImpl: async () => {
+      throw new Error("fetch must not run without credentials");
+    },
+  }), false);
+  assert.equal(resolveCalls, 1);
+});
+
+test("deliverReport keeps a bounded timeout when timeoutMs is zero, negative, or NaN", async () => {
+  for (const timeoutMs of [0, -50, Number.NaN]) {
+    let sawSignal;
+    const result = await Promise.race([
+      deliverReport({ event: "run_started" }, {
+        credentials: { url: "https://orrery.example.test", key: "secret-key" },
+        env: { ORRERY_HOOK_TIMEOUT_MS: "25" },
+        timeoutMs,
+        fetchImpl: (_url, { signal }) => {
+          sawSignal = signal;
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+        },
+      }),
+      new Promise((resolve) => {
+        setTimeout(() => resolve("unbounded"), 1000).unref();
+      }),
+    ]);
+    assert.equal(result, false, `timeoutMs=${String(timeoutMs)} must fall back to a bounded timeout`);
+    assert.ok(sawSignal instanceof AbortSignal);
+  }
+});
+
+test("deliverReport swallows an already-aborted caller signal", async () => {
   const controller = new AbortController();
   controller.abort();
   assert.equal(await deliverReport({ event: "run_started" }, {
     credentials: { url: "https://orrery.example.test", key: "secret-key" },
+    env: {},
+    timeoutMs: 250,
     signal: controller.signal,
     fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
       if (signal.aborted) reject(signal.reason);

@@ -17,7 +17,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { packageRelease } from "./package-release.mjs";
-import { IN_PROCESS_SHARED_MODULES, SHARED_MODULES, inProcessIntegrations } from "./sync-shared.mjs";
+import {
+  IN_PROCESS_SHARED_MODULES,
+  SHARED_MODULES,
+  inProcessIntegrations,
+  syncShared,
+} from "./sync-shared.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const BRIDGE_INTEGRATIONS = [
@@ -298,6 +303,8 @@ async function writeFixtureRepo(t, {
 async function writeInProcessFixtureRepo(t, {
   drift = false,
   executable = false,
+  shared = true,
+  files = {},
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "orrery-release-in-process-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -309,8 +316,8 @@ async function writeInProcessFixtureRepo(t, {
     `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
 
   const fixtureRoot = join(root, "harnesses", "pi-fixture");
-  const shared = join(fixtureRoot, "src", "shared");
-  await mkdir(shared, { recursive: true });
+  const sharedDir = join(fixtureRoot, "src", "shared");
+  await mkdir(sharedDir, { recursive: true });
   await writeFile(join(fixtureRoot, "package.json"), `${JSON.stringify({
     name: "@forge-orbit/pi-fixture-orrery",
     version: "9.9.9",
@@ -321,13 +328,61 @@ async function writeInProcessFixtureRepo(t, {
     'import { deliverReport } from "./shared/hook-runtime.mjs";\nexport { deliverReport };\n');
   await writeFile(join(fixtureRoot, "src", "index.test.mjs"),
     'import { test } from "node:test";\ntest("fixture", () => {});\n');
-  for (const name of IN_PROCESS_SHARED_MODULES) {
-    const contents = drift && name === "inbox-wait.mjs"
-      ? "// drifted copy\n"
-      : `// canonical ${name}\n`;
-    await writeFile(join(shared, name), contents);
+  if (shared) {
+    for (const name of IN_PROCESS_SHARED_MODULES) {
+      const contents = drift && name === "inbox-wait.mjs"
+        ? "// drifted copy\n"
+        : `// canonical ${name}\n`;
+      await writeFile(join(sharedDir, name), contents);
+    }
   }
   await chmod(join(fixtureRoot, "src", "index.mjs"), executable ? 0o755 : 0o644);
+  for (const [relativePath, contents] of Object.entries(files)) {
+    const destination = join(fixtureRoot, relativePath);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, contents);
+  }
+  return root;
+}
+
+/** A disposable repo with one Integration of each runtime model. */
+async function writeMixedFixtureRepo(t) {
+  const root = await mkdtemp(join(tmpdir(), "orrery-release-mixed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const modules = new Set([...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]);
+  await mkdir(join(root, "shared"), { recursive: true });
+  for (const name of modules) {
+    await writeFile(join(root, "shared", name), `// canonical ${name}\n`);
+  }
+  await writeFile(join(root, "package.json"),
+    `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
+
+  const bridgeRoot = join(root, "harnesses", "bridge-fixture");
+  await mkdir(join(bridgeRoot, "scripts"), { recursive: true });
+  await writeFile(join(bridgeRoot, "scripts", "report-hook.mjs"), "// fixture hook\n");
+  for (const name of SHARED_MODULES) {
+    await writeFile(join(bridgeRoot, "scripts", name), `// canonical ${name}\n`);
+  }
+
+  const inProcessRoot = join(root, "harnesses", "in-process-fixture");
+  await mkdir(join(inProcessRoot, "src", "shared"), { recursive: true });
+  await writeFile(join(inProcessRoot, "package.json"), `${JSON.stringify({
+    name: "@forge-orbit/in-process-fixture",
+    version: "9.9.9",
+    type: "module",
+  }, null, 2)}\n`);
+  await writeFile(join(inProcessRoot, "src", "index.mjs"), "export const ready = true;\n");
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    await writeFile(join(inProcessRoot, "src", "shared", name), `// canonical ${name}\n`);
+  }
+
+  const cloudRoot = join(root, "harnesses", "cloud-fixture");
+  await mkdir(join(cloudRoot, ".devin-plugin"), { recursive: true });
+  await writeFile(join(cloudRoot, ".devin-plugin", "plugin.json"), `${JSON.stringify({
+    name: "orrery-cloud",
+    version: "9.9.9",
+    platforms: ["cloud"],
+  }, null, 2)}\n`);
   return root;
 }
 
@@ -625,10 +680,20 @@ test("the drift guard accepts a synced fixture and archives executable bits", as
   assert.equal(entry.mode & 0o111, 0o111, "the executable bit must survive archiving");
 });
 
-test("an In-Process Integration is discovered, parity-checked, and staged without its tests", async (t) => {
-  const root = await writeInProcessFixtureRepo(t, { executable: true });
+test("an In-Process Integration is discovered, synced, parity-checked, and staged without its tests", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, { executable: true, shared: false });
   const discovered = await inProcessIntegrations(join(root, "harnesses"));
   assert.deepEqual(discovered, ["pi-fixture"]);
+
+  const written = await syncShared({ rootDir: root });
+  assert.deepEqual(written, IN_PROCESS_SHARED_MODULES.map((name) => `harnesses/pi-fixture/src/shared/${name}`));
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    assert.deepEqual(
+      await readFile(join(root, "harnesses", "pi-fixture", "src", "shared", name)),
+      await readFile(join(root, "shared", name)),
+      `syncShared must copy ${name} verbatim`,
+    );
+  }
 
   const outDir = await absentOutput(t, "orrery-release-in-process-out-");
   const release = await packageRelease({ root, outDir });
@@ -667,4 +732,62 @@ test("the packager refuses a drifted In-Process shared core before staging", asy
   );
   assert.equal(existsSync(outDir), false,
     "the packager must not create an output directory on in-process drift");
+});
+
+test("release kinds cover bridge, cloud, and in-process Integrations", async (t) => {
+  const root = await writeMixedFixtureRepo(t);
+  const outDir = await absentOutput(t, "orrery-release-mixed-out-");
+  const release = await packageRelease({ root, outDir });
+
+  assert.deepEqual(release.integrations,
+    ["bridge-fixture", "cloud-fixture", "in-process-fixture"]);
+  assert.deepEqual(release.kinds, {
+    "bridge-fixture": "bridge",
+    "cloud-fixture": "cloud",
+    "in-process-fixture": "in-process",
+  });
+  assert.deepEqual(release.bridges, ["bridge-fixture"]);
+  assert.deepEqual(release.inProcess, ["in-process-fixture"]);
+});
+
+test("the packager accepts nested intra-bundle references, including .d.ts files", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, {
+    files: {
+      "src/nested/helper.mjs": 'import "../shared/credentials.mjs";\nexport const ready = true;\n',
+      "src/nested/types.d.ts": 'export * from "../shared/hook-runtime.mjs";\n',
+    },
+  });
+  const outDir = await absentOutput(t, "orrery-release-nested-ok-out-");
+  const release = await packageRelease({ root, outDir });
+  const bundleDir = join(outDir, "bundles", "pi-fixture");
+  assert.ok(existsSync(join(bundleDir, "src", "nested", "helper.mjs")));
+  assert.ok(existsSync(join(bundleDir, "src", "nested", "types.d.ts")));
+  const archived = parseTar(gunzipSync(await readFile(release.archives[0].path)))
+    .map(({ path }) => path);
+  assert.ok(archived.includes("src/nested/helper.mjs"));
+  assert.ok(archived.includes("src/nested/types.d.ts"));
+});
+
+test("the packager rejects .d.ts and nested imports that climb above the bundle root", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, {
+    files: {
+      "src/types.d.ts": 'export * from "../../shared/hook-runtime.mjs";\n',
+    },
+  });
+  const outDir = await absentOutput(t, "orrery-release-types-escape-out-");
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /outside its bundle/i,
+  );
+
+  const rootFile = await writeInProcessFixtureRepo(t, {
+    files: {
+      "escape.mjs": 'import "../shared/credentials.mjs";\n',
+    },
+  });
+  const rootOut = await absentOutput(t, "orrery-release-root-escape-out-");
+  await assert.rejects(
+    packageRelease({ root: rootFile, outDir: rootOut }),
+    /outside its bundle/i,
+  );
 });

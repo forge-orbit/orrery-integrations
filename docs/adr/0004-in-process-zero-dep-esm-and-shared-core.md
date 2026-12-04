@@ -4,6 +4,8 @@ Status: accepted
 
 Wave 2 adds In-Process Integrations (`harnesses/pi/`, `harnesses/opencode/`) that load directly inside a Harness's native SDK runtime. They subscribe to lifecycle events in process, register Orrery's remote `/mcp` endpoint programmatically, and expose `orrery_wait_for_input` without a stdio proxy. They must inherit the same Credential Source (ADR 0001) and the same formally verified lease fence as every Bridge Integration.
 
+This ADR refines ADR 0003: Wave 2 Pi and OpenCode ship zero-dependency ESM `.mjs` + `.d.ts` packages that run directly under root `npm test`, instead of requiring the isolated TypeScript/npm build CI job contemplated when ADR 0003 was accepted.
+
 ## Decision
 
 - **In-Process Integrations ship zero-runtime-dependency ESM.** A package is `.mjs` source plus hand-written `.d.ts` declarations. The Harness SDK is a host-provided `peerDependencies` entry; nothing is bundled, installed, or transpiled to run the package. Root `pnpm test` (or `npm test`) executes the source directly on Node 22+ with no build step and no `node_modules` install.

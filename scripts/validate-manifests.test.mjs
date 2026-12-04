@@ -737,10 +737,11 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
 
 test("the test script covers every test file in the repository", () => {
   const { scripts } = readJson("package.json");
-  assert.ok(scripts.test.includes("harnesses/*/scripts/*.test.mjs"));
-  assert.ok(scripts.test.includes("harnesses/*/src/*.test.mjs"));
-  assert.ok(scripts.test.includes("harnesses/*/src/**/*.test.mjs"));
-  assert.ok(scripts.test.includes("scripts/*.test.mjs"));
-  assert.ok(scripts.test.includes("shared/*.test.mjs"));
+  assert.ok(scripts.test.includes("'harnesses/*/scripts/*.test.mjs'"));
+  assert.ok(scripts.test.includes("'harnesses/*/src/**/*.test.mjs'"));
+  assert.ok(!scripts.test.includes("harnesses/*/src/*.test.mjs'"),
+    "the recursive src glob already covers top-level src tests");
+  assert.ok(scripts.test.includes("'scripts/*.test.mjs'"));
+  assert.ok(scripts.test.includes("'shared/*.test.mjs'"));
   assert.equal(scripts["sync:shared"], "node scripts/sync-shared.mjs");
 });

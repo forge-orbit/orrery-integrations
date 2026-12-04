@@ -137,6 +137,23 @@ function mergeSignals(signal, timeoutMs) {
 }
 
 /**
+ * POST one report and drain the response. Redirects are refused so a key is
+ * never replayed to another origin. Resolves true only on a 2xx and throws on
+ * transport failure so each caller decides how to report it.
+ */
+async function sendReport(url, key, report, { fetchImpl, timeout, signal }) {
+  const response = await fetchImpl(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify(report),
+    redirect: "error",
+    signal: mergeSignals(signal, timeout),
+  });
+  await response.text?.();
+  return response.ok === true;
+}
+
+/**
  * POST one report with an in-process caller's credentials and cancellation.
  *
  * Supports an explicit `credentials` object or `resolveCredentialsImpl`, an
@@ -162,40 +179,24 @@ export async function deliverReport(report, options = {}) {
     const platform = options.platform ?? process.platform;
     const resolve = options.resolveCredentialsImpl ?? resolveCredentials;
     const resolved = options.credentials ?? await resolve({ env, platform });
-    if (!resolved?.url || !resolved?.key) return false;
-    const timeout = options.timeoutMs ?? timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const response = await (options.fetchImpl ?? fetch)(withPath(resolved.url, HOOK_PATH), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${resolved.key}`,
-      },
-      body: JSON.stringify(report),
-      redirect: "error",
-      signal: mergeSignals(options.signal, timeout),
+    const rawUrl = resolved?.url instanceof URL ? resolved.url.href : resolved?.url;
+    const url = parseBaseUrl(rawUrl);
+    const key = trimmed(resolved?.key);
+    if (url === null || key === null) return false;
+    const requestedTimeout = options.timeoutMs;
+    // Never issue an unbounded fetch: invalid, zero, and negative timeouts fall
+    // back to the environment setting or the hook default.
+    const timeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? requestedTimeout
+      : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    return await sendReport(withPath(url, HOOK_PATH), key, report, {
+      fetchImpl: options.fetchImpl ?? fetch,
+      timeout,
+      signal: options.signal,
     });
-    await response.text?.();
-    return response.ok === true;
   } catch {
     return false;
   }
-}
-
-/**
- * POST one report and drain the response. Redirects are refused so a key is
- * never replayed to another origin. Resolves true only on a 2xx; throws on
- * transport failure so each caller decides how to report it.
- */
-async function sendReport(url, key, report, { fetchImpl, timeout }) {
-  const response = await fetchImpl(url, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-    body: JSON.stringify(report),
-    redirect: "error",
-    signal: AbortSignal.timeout(timeout),
-  });
-  await response.text?.();
-  return response.ok === true;
 }
 
 /**

@@ -7,8 +7,9 @@
 // an external `tar` or `zip` binary.
 //
 // Before staging it refuses to run while any Bridge Integration's bundled copy
-// of `shared/{credentials,mcp-stdio,hook-runtime}.mjs` has drifted from the
-// canonical `shared/` modules (ADR 0002).
+// of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any
+// In-Process Integration's `src/shared/` copy has drifted from the canonical
+// `shared/` modules (ADR 0002 and ADR 0004).
 //
 // Usage: `node scripts/package-release.mjs [--out <dir>]`
 import { createHash } from "node:crypto";
@@ -21,6 +22,8 @@ import {
   SHARED_MODULES,
   bridgeIntegrations,
   inProcessIntegrations,
+  isBridgeIntegration,
+  isInProcessIntegration,
 } from "./sync-shared.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -32,12 +35,10 @@ export const INTEGRATION_KINDS = Object.freeze(["bridge", "cloud", "in-process"]
 /** Files and directories that never belong in a standalone bundle. */
 const EXCLUDED_FILE_NAMES = new Set([".DS_Store"]);
 const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "dist", "node_modules", "coverage"]);
-/** References that only resolve inside the monorepo, never in a bundle. */
-const MONOREPO_REFERENCE_PATTERNS = [/\.\.\/shared(?:\/|\b)/, /\.\.\/\.\.\//];
 const MARKDOWN_LINK = /\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+["'][^)]*["'])?\s*\)/g;
 const MARKDOWN_REFERENCE = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
 const QUOTED_RELATIVE = /["'](\.{1,2}\/[^"'\n]*)["']/g;
-const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs"]);
+const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs", ".ts"]);
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
 
 /** Every Integration directory under `harnesses/`, sorted by ID. */
@@ -67,16 +68,9 @@ export async function discoverInProcessIntegrations({ root = ROOT } = {}) {
  * Cloud MCP Integration.
  */
 export async function integrationKind(id, { root = ROOT } = {}) {
-  const directory = join(root, "harnesses", id);
-  const scripts = await readdir(join(directory, "scripts")).catch(() => []);
-  if (scripts.includes("report-hook.mjs")) return "bridge";
-  const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
-  if (
-    files.some((file) => file.isFile() && file.name === "package.json")
-    && files.some((file) => file.isDirectory() && file.name === "src")
-  ) {
-    return "in-process";
-  }
+  const harnessesDir = join(root, "harnesses");
+  if (await isBridgeIntegration(harnessesDir, id)) return "bridge";
+  if (await isInProcessIntegration(harnessesDir, id)) return "in-process";
   return "cloud";
 }
 
@@ -193,15 +187,7 @@ function escapesBundle(relativePath, reference) {
   return resolved === ".." || resolved.startsWith("../");
 }
 
-function assertNoMonorepoReferences(text, relativePath, displayPath = relativePath) {
-  for (const pattern of MONOREPO_REFERENCE_PATTERNS) {
-    if (pattern.test(text)) {
-      throw new Error(
-        `Staged file ${displayPath} references the monorepo (${pattern}); `
-          + "a standalone bundle must not escape its own directory.",
-      );
-    }
-  }
+function assertBundleContainment(text, relativePath, displayPath = relativePath) {
   for (const reference of relativeReferences(text, relativePath)) {
     if (!escapesBundle(relativePath, reference)) continue;
     throw new Error(
@@ -224,7 +210,7 @@ async function stageBundle({ root, outDir, id }) {
     await chmod(destination, mode & 0o7777);
     const contents = await readFile(destination);
     if (looksLikeText(contents)) {
-      assertNoMonorepoReferences(
+      assertBundleContainment(
         contents.toString("utf8"),
         file.relativePath,
         `harnesses/${id}/${file.relativePath}`,
