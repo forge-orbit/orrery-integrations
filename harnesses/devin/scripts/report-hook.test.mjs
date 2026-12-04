@@ -18,10 +18,21 @@ const hook = (overrides = {}) => ({
   ...overrides,
 });
 
+/** Variables a harness always passes through, independent of any Orrery setting. */
+const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
+
+/**
+ * The child environment a harness would actually hand the hook.
+ *
+ * Only the safe baseline is inherited from this process; every Orrery variable
+ * must be supplied by the test. Dropping the ambient environment means a
+ * developer's own `ORRERY_*` exports, `XDG_CONFIG_HOME`, and `APPDATA` can never
+ * satisfy a test by accident or point it at a live server.
+ */
 function cleanEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("ORRERY_")) delete env[key];
+  const env = {};
+  for (const name of SAFE_BASELINE_ENV_VARS) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   return { ...env, ...overrides };
 }
@@ -45,6 +56,19 @@ function runHook(input, env) {
     child.stdin.end(input);
   });
 }
+
+test("the child environment is hermetic: only the safe baseline plus explicit overrides", () => {
+  const env = cleanEnv({ ORRERY_URL: "http://127.0.0.1:1" });
+  // Every key must be a safe baseline variable or an override this test passed in.
+  // An ambient spread would leak the developer's own exports and config location here.
+  assert.deepEqual(
+    Object.keys(env).filter((name) => !SAFE_BASELINE_ENV_VARS.includes(name)).toSorted(),
+    ["ORRERY_URL"],
+  );
+  for (const name of ["ORRERY_API_KEY", "ORRERY_CONFIG_FILE", "XDG_CONFIG_HOME", "APPDATA"]) {
+    assert.equal(env[name], undefined, `${name} must never leak in from the ambient environment`);
+  }
+});
 
 test("SessionStart maps to run_started with the contract run key", () => {
   const report = buildReport(hook(), { at: AT });

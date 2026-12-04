@@ -133,12 +133,28 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
   }
 });
 
-test("both installable packages carry the same MCP transport", () => {
+test("every Bridge Integration carries the same MCP transport", async () => {
   const script = "scripts/mcp-stdio.mjs";
-  assert.deepEqual(
-    readFileSync(resolve(ROOT, "harnesses/codex", script)),
-    readFileSync(resolve(ROOT, "harnesses/claude-code", script)),
-  );
+  const ids = await bridgeIntegrations();
+  for (const required of ["claude-code", "codex", "devin"]) {
+    assert.ok(ids.includes(required), `${required} must be a Bridge Integration`);
+  }
+  const [first, ...rest] = ids;
+  const canonical = readFileSync(resolve(ROOT, "harnesses", first, script));
+  for (const id of rest) {
+    assert.deepEqual(
+      readFileSync(resolve(ROOT, "harnesses", id, script)),
+      canonical,
+      `harnesses/${id}/${script} must carry the same transport as harnesses/${first}/${script}`,
+    );
+  }
+});
+
+test("both Devin Integrations ship a non-empty README", () => {
+  for (const source of ["harnesses/devin", "harnesses/devin-cloud"]) {
+    const readme = readText(`${source}/README.md`);
+    assert.ok(readme.trim().length > 0, `${source}/README.md must not be empty`);
+  }
 });
 
 test("Devin Local manifest, MCP config, plugin-root hooks, and branding are valid", () => {

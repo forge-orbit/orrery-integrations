@@ -38,7 +38,10 @@ When you need a decision only a human can make:
 1. Call `ask_for_input` with the `issueId`, the `runId`, your question, and an optional
    `proposedFallback`.
 2. Poll the answer with `list_issue_questions` for that `issueId` until the question's `status`
-   is no longer `open`, or call `orrery_wait_for_input` if the Orrery deployment exposes it.
+   is no longer `open`. Polling is the only way to read an answer from a Devin Cloud session:
+   `orrery_wait_for_input` is synthesized by the local stdio bridge and does not exist on
+   Orrery's remote `/mcp` endpoint. If the claim lease is close to expiry while you poll, renew
+   it with `renew_claim` and the `issueId` and `sessionId` that `claim_issue` returned.
 3. Read `question.answer` and act on it. If the status is `paused`, only a human can answer:
    keep polling or report that you are blocked. If it is `fallback_used`, use
    `question.fallback` as the authorized answer.
