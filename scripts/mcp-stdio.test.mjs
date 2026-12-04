@@ -21,12 +21,6 @@ const BRIDGE_INTEGRATIONS = ["claude-code", "codex", "gemini-cli"];
 const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 /** Where a harness that has no `.mcp.json` declares its Orrery MCP server. */
 const MCP_CONFIG_FILES = { "gemini-cli": "gemini-extension.json" };
-/**
- * Names Gemini CLI redacts from an MCP server's inherited environment. A
- * variable matching one of these survives only when the server's `env` block
- * forwards it explicitly.
- */
-const SECRET_SHAPED = /TOKEN|SECRET|PASSWORD|KEY|AUTH|CREDENTIAL/;
 
 function harnessRoot(harness) {
   return fileURLToPath(new URL(`../harnesses/${harness}/`, import.meta.url));
@@ -115,21 +109,21 @@ function allowlistedEnv(config, env) {
 }
 
 /**
- * Gemini CLI-style sanitization: secret-shaped variables are redacted from the
- * inherited environment, and only the server's explicit `env` forwards survive.
- * A manifest that forgets a forward therefore fails here.
+ * Gemini CLI-style MCP sanitization: the child starts from the minimal OS
+ * baseline only, then receives exactly the variables `mcpServers.orrery.env`
+ * forwards. Gemini CLI expands an undefined `$VAR` reference to an empty
+ * string, so a manifest that forgets a forward leaves the bridge unconfigured
+ * here rather than silently borrowing the developer's environment.
  */
 function sanitizedEnv(config, env) {
-  const resolved = withSafeBaseline(env);
   const filtered = {};
-  for (const [name, value] of Object.entries(resolved)) {
-    if (!SECRET_SHAPED.test(name)) filtered[name] = value;
+  for (const name of SAFE_BASELINE_ENV_VARS) {
+    if (process.env[name] !== undefined) filtered[name] = process.env[name];
   }
   for (const [name, reference] of Object.entries(config.env)) {
     const match = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(reference);
     assert.ok(match !== null, `${name} must forward a $VARIABLE reference, never a literal value`);
-    const value = resolved[match[1]];
-    if (value !== undefined) filtered[name] = value;
+    filtered[name] = env[match[1]] ?? "";
   }
   return filtered;
 }
@@ -543,6 +537,19 @@ test("the Gemini CLI manifest forwards a key file past the sanitizer for the env
     });
     assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
     assert.equal(requests.at(0).headers.authorization, `Bearer ${credential}`);
+  });
+
+test("the Gemini CLI manifest expands an unset $VAR to an empty string so config.json still wins",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, requests } = await startOrrery(t, noopHandler);
+    const { configFile } = await configFixture(t, baseUrl);
+
+    const { call, env } = await spawnBridge(t, "gemini-cli", { ORRERY_CONFIG_FILE: configFile });
+    assert.equal(env.ORRERY_URL, "", "an undefined $ORRERY_URL must expand to an empty string");
+    assert.equal(env.ORRERY_API_KEY, "");
+    assert.equal(env.ORRERY_API_KEY_FILE, "");
+    assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+    assert.equal(requests.at(0).headers.authorization, `Bearer ${diskCredential}`);
   });
 
 test("the Gemini CLI manifest forwards XDG_CONFIG_HOME past the extension environment",

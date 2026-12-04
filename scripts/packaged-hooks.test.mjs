@@ -6,7 +6,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -499,30 +498,56 @@ const geminiHooks = await declaredHooks(GEMINI);
 const EXTENSION_SAFE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR"];
 
 /**
- * The environment Gemini CLI hands an extension process: standard safe
- * variables plus only the `envVar`s declared in the manifest's `settings`
- * array. Anything else is stripped, so a manifest that forgets to declare a
- * credential variable fails here.
+ * Names Gemini CLI's hook sanitizer redacts from a subprocess environment. It is
+ * the CLI's own `sanitizeEnvironment()` pattern list, applied to `process.env`
+ * before every hook runs.
+ */
+const HOOK_REDACTED_NAMES = /TOKEN|SECRET|PASSWD|PASSWORD|KEY|AUTH|CREDENTIAL|CREDS|PRIVATE|CERT/;
+
+/**
+ * The environment Gemini CLI hands a hook subprocess: its own environment after
+ * the pattern-based sanitizer, plus the extension's declared `settings`
+ * variables, which the manifest allowlists past that sanitizer.
+ *
+ * Ambient variables are never inherited here beyond the safe baseline, so a
+ * developer's shell exports cannot satisfy a test by accident. Non-secret names
+ * (such as `XDG_CONFIG_HOME`, `APPDATA`, and `ORRERY_CONFIG_FILE`) pass through
+ * the sanitizer unchanged; a secret-shaped name survives only when `settings`
+ * declares it.
  */
 async function geminiExtensionEnv(env) {
   const manifest = JSON.parse(
     await readFile(join(harnessRoot("gemini-cli"), "gemini-extension.json"), "utf8"),
   );
+  const declared = new Set(manifest.settings.map((setting) => setting.envVar.toUpperCase()));
   const resolved = { ...env };
   for (const name of EXTENSION_SAFE_ENV_VARS) {
     if (resolved[name] === undefined && process.env[name] !== undefined) {
       resolved[name] = process.env[name];
     }
   }
-  const declared = new Set([
-    ...EXTENSION_SAFE_ENV_VARS,
-    ...manifest.settings.map((setting) => setting.envVar),
-  ]);
   const filtered = {};
-  for (const name of declared) {
-    if (resolved[name] !== undefined) filtered[name] = resolved[name];
+  for (const [name, value] of Object.entries(resolved)) {
+    const upper = name.toUpperCase();
+    if (HOOK_REDACTED_NAMES.test(upper) && !declared.has(upper)) continue;
+    filtered[name] = value;
   }
   return filtered;
+}
+
+/** A `config.json` discoverable through `$XDG_CONFIG_HOME/orrery/config.json`. */
+async function xdgConfigFixture(t, baseUrl) {
+  const dir = await mkdtemp(join(tmpdir(), "orrery-hook-xdg-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configDir = join(dir, "orrery");
+  await mkdir(configDir, { recursive: true });
+  await writeFile(join(configDir, "agent.key"), `${DISK_KEY}\n`, { mode: 0o600 });
+  await writeFile(join(configDir, "config.json"), JSON.stringify({
+    version: 1,
+    url: baseUrl,
+    apiKeyFile: "agent.key",
+  }));
+  return { xdgConfigHome: dir };
 }
 
 test("Gemini CLI hooks report every lifecycle event under an env-stripped extension environment",
@@ -535,44 +560,71 @@ test("Gemini CLI hooks report every lifecycle event under an env-stripped extens
           ORRERY_URL: baseUrl,
           ORRERY_API_KEY: ENV_KEY,
           ORRERY_CONFIG_FILE: "/nonexistent/orrery/config.json",
-          XDG_CONFIG_HOME: "/nonexistent/orrery/xdg",
-          ORRERY_HOOK_DEBUG: "1",
         }),
       });
       assert.equal(result.code, 0, hook.event);
       assert.equal(result.stdout, "{}\n", `${hook.event} stdout contract`);
-      assert.equal(result.stderr, "", `${hook.event} must stay silent once the debug flag is stripped`);
+      assert.equal(result.stderr, "", `${hook.event} must stay silent`);
       assert.equal(received.length, 1, `${hook.event} must report exactly once`);
       assert.equal(received[0].headers.authorization, `Bearer ${ENV_KEY}`);
       assert.equal(assertPrivacy(received[0].body).event, GEMINI.events[hook.event], hook.event);
     }
   });
 
-test("Gemini CLI strips variables the extension manifest does not declare",
+test("Gemini CLI hooks never receive an ORRERY_AGENT_KEY the settings array does not allowlist",
   { timeout: 10_000 }, async (t) => {
-    const { received } = await startOrrery(t);
-    const dir = await mkdtemp(join(tmpdir(), "orrery-hook-gemini-env-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const traceFile = join(dir, "trace.jsonl");
+    const { baseUrl, received } = await startOrrery(t);
+    const [hook] = geminiHooks.filter((entry) => entry.event === "SessionStart");
+
+    // GEMINI_* names the sanitizer redacts are only kept via `settings`. If
+    // ORRERY_AGENT_KEY survived, the env Credential Source would complete and
+    // the hook would authenticate; because it is stripped, no request is sent.
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: hookPayload("SessionStart"),
+      env: await geminiExtensionEnv({ ORRERY_URL: baseUrl, ORRERY_AGENT_KEY: ENV_KEY }),
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "{}\n");
+    assert.equal(result.stderr, "");
+    assert.equal(received.length, 0, "the undeclared ORRERY_AGENT_KEY alias must never reach a hook");
+  });
+
+test("Gemini CLI hooks authenticate from config.json under an env-stripped extension environment",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, received } = await startOrrery(t);
+    const { configFile } = await configFixture(t, baseUrl);
     const [hook] = geminiHooks.filter((entry) => entry.event === "SessionStart");
 
     const result = await runHookCommand(t, hook.argv, {
       stdin: hookPayload("SessionStart"),
-      env: await geminiExtensionEnv({
-        ORRERY_URL: "http://127.0.0.1:1",
-        ORRERY_API_KEY: ENV_KEY,
-        ORRERY_HOOK_TIMEOUT_MS: "250",
-        // Neither of these is declared in `settings`, so Gemini CLI strips them.
-        ORRERY_HOOK_DEBUG: "1",
-        ORRERY_HOOK_TRACE: traceFile,
-        GITHUB_TOKEN: "sneaky",
-      }),
+      env: await geminiExtensionEnv({ ORRERY_CONFIG_FILE: configFile }),
     });
     assert.equal(result.code, 0);
     assert.equal(result.stdout, "{}\n");
-    assert.equal(result.stderr, "", "the undeclared debug flag must never reach the hook");
-    assert.equal(existsSync(traceFile), false, "the undeclared trace flag must never reach the hook");
-    assert.equal(received.length, 0);
+    assert.equal(result.stderr, "");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].headers.authorization, `Bearer ${DISK_KEY}`);
+    const sent = assertPrivacy(received[0].body);
+    assert.equal(sent.event, "run_started");
+    assert.deepEqual(sent.runKey, { harness: "gemini-cli", nativeSessionId: SESSION });
+  });
+
+test("Gemini CLI hooks discover config.json through a non-secret XDG_CONFIG_HOME",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, received } = await startOrrery(t);
+    const { xdgConfigHome } = await xdgConfigFixture(t, baseUrl);
+    const [hook] = geminiHooks.filter((entry) => entry.event === "SessionStart");
+
+    // XDG_CONFIG_HOME is not secret-shaped, so Gemini CLI's hook sanitizer
+    // leaves it in place and the default config.json location resolves.
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: hookPayload("SessionStart"),
+      env: await geminiExtensionEnv({ XDG_CONFIG_HOME: xdgConfigHome }),
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "{}\n");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].headers.authorization, `Bearer ${DISK_KEY}`);
   });
 
 test("Gemini CLI BeforeModel reports llm_request.model and nothing else from the request",

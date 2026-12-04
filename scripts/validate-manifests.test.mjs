@@ -106,12 +106,19 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
   }
 });
 
-test("both installable packages carry the same MCP transport", () => {
-  const script = "scripts/mcp-stdio.mjs";
-  assert.deepEqual(
-    readFileSync(resolve(ROOT, "harnesses/codex", script)),
-    readFileSync(resolve(ROOT, "harnesses/claude-code", script)),
-  );
+test("every Bridge Integration carries the same MCP transport", async () => {
+  const ids = await bridgeIntegrations();
+  for (const required of ["claude-code", "codex", "gemini-cli"]) {
+    assert.ok(ids.includes(required), `${required} must be a Bridge Integration`);
+  }
+  const transports = ids.map((id) => ({
+    id,
+    bytes: readFileSync(resolve(ROOT, "harnesses", id, "scripts", "mcp-stdio.mjs")),
+  }));
+  const [first, ...rest] = transports;
+  for (const { id, bytes } of rest) {
+    assert.deepEqual(bytes, first.bytes, `${id} MCP transport differs from ${first.id}`);
+  }
 });
 
 test("Gemini CLI extension manifest is valid and forwards every credential past the sanitizer", () => {
@@ -199,16 +206,26 @@ test("Gemini CLI hooks config uses millisecond timeouts and never hooks the stre
 });
 
 test("Gemini CLI ships a square 1:1 logo and a README", () => {
-  const logo = readText("harnesses/gemini-cli/assets/logo.svg");
+  const source = "harnesses/gemini-cli";
+  for (const asset of ["assets/logo.svg", "README.md", "hooks/hooks.json", "gemini-extension.json"]) {
+    assert.ok(existsSync(resolve(ROOT, source, asset)), `expected ${source}/${asset} to exist`);
+  }
+
+  const logo = readText(`${source}/assets/logo.svg`);
   assert.match(logo, /<svg\b/);
   assert.match(logo, /viewBox="0 0 128 128"/, "the logo must be a 1:1 square");
   assert.ok(!/<image\b/.test(logo), "the logo must stay crisp vector art");
 
-  const readme = readText("harnesses/gemini-cli/README.md");
+  const readme = readText(`${source}/README.md`);
   assert.match(readme, /gemini extensions install \.\/harnesses\/gemini-cli/);
   assert.match(readme, /gemini extensions config orrery/);
   assert.match(readme, /sanitiz/i);
   assert.match(readme, /config\.json/);
+  // Hooks only see the four canonical settings variables; the agent-key alias
+  // is forwarded to the MCP server only.
+  assert.match(readme, /the MCP transport also accepts `ORRERY_AGENT_KEY`/,
+    "the README must scope the ORRERY_AGENT_KEY alias to the MCP transport");
+  assert.match(readme, /agent-key aliases are honoured by the MCP transport only, not by hooks/);
 });
 
 test("every Bridge Integration bundles a byte-for-byte copy of the shared runtime", async () => {

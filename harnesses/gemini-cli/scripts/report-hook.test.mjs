@@ -8,6 +8,9 @@ import { buildReport, endpoint, mapEvent, SCHEMA } from "./report-hook.mjs";
 
 const HOOK_PATH = fileURLToPath(new URL("./report-hook.mjs", import.meta.url));
 
+/** The only ambient variables a subprocess test may inherit. */
+const BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
+
 const hook = (overrides = {}) => ({
   session_id: "0f0c8f2a-2f1e-4a1a-9f6b-1c2d3e4f5a6b",
   transcript_path: "/home/private/transcript.json",
@@ -18,10 +21,16 @@ const hook = (overrides = {}) => ({
   ...overrides,
 });
 
+/**
+ * Never inherit ambient `process.env` in subprocess tests: a developer's shell
+ * exports (`ORRERY_*`, `XDG_CONFIG_HOME`, ...) must not satisfy a test by
+ * accident or reach a live server. Only the minimal baseline plus explicit
+ * overrides are passed.
+ */
 function cleanEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("ORRERY_")) delete env[key];
+  const env = {};
+  for (const name of BASELINE_ENV_VARS) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   return { ...env, ...overrides };
 }

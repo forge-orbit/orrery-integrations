@@ -44,10 +44,14 @@ const EVENT_MAP = {
   BeforeModel: "run_heartbeat",
 };
 
+/** The raw Gemini CLI event name, or an empty string when absent. */
+function eventName(hook) {
+  return typeof hook?.hook_event_name === "string" ? hook.hook_event_name : "";
+}
+
 /** Map a raw Gemini CLI hook event name to a RunEventType, or null when ignored. */
 export function mapEvent(hook) {
-  const name = typeof hook?.hook_event_name === "string" ? hook.hook_event_name : "";
-  return EVENT_MAP[name] ?? null;
+  return EVENT_MAP[eventName(hook)] ?? null;
 }
 
 /**
@@ -64,12 +68,12 @@ export function mapEvent(hook) {
  * `harnessVersion` is always null rather than invented.
  */
 export function buildReport(hook, options = {}) {
-  const event = mapEvent(hook);
+  const name = eventName(hook);
+  const event = EVENT_MAP[name] ?? null;
   if (event === null) return null;
   const nativeSessionId = trimmed(hook?.session_id);
   if (nativeSessionId === null) return null;
 
-  const name = typeof hook?.hook_event_name === "string" ? hook.hook_event_name : "";
   // `llm_request.model` is the only model attribution Gemini CLI offers, and
   // only `BeforeModel` carries it. Never synthesise a model from another event.
   const model = name === "BeforeModel" ? trimmed(hook?.llm_request?.model) : null;
