@@ -19,7 +19,9 @@ The drive covers every shipped Integration, not only the two marketplaces:
 | `gemini-cli` | `gemini extensions install` | `gemini mcp list` reports Connected | CLI hook trace | installed extension bridge wait |
 | `devin-cloud` | `devin plugins install --local` | remote Streamable HTTP `/mcp` | explicit `orrery_run_checkin` | remote polled reply |
 
-`pass` means the real installed artifact exercised the behavior. `registration`, `artifact`, `manifest`, and `explicit` are evidence levels used when a provider quota, account policy, or missing login blocks the model path; the drive still verifies the installed package and the real Orrery endpoint. A hard failure fails the drive.
+`pass` means the real installed artifact exercised the behavior. `package` means the CLI was absent or explicitly skipped and the drive validated the package manifest and ran its real hook and MCP commands directly. `registration`, `artifact`, and `explicit` are evidence levels used when a provider quota, account policy, or missing login blocks the model path; the package and the real Orrery endpoint are still verified. A hard failure fails the drive.
+
+You do not need to install every harness. A missing CLI automatically takes the `package` path. Set `ORRERY_SMOKE_PACKAGE_ONLY=all` to force that path for every optional harness, or pass a comma-separated list such as `antigravity,devin,gemini-cli,cursor` to skip only those installers. Codex and Claude Code remain required because their marketplace installs are the baseline.
 
 ## Run the full check
 
@@ -36,8 +38,8 @@ Use a sibling `orrery` checkout with its dependencies installed via `pnpm instal
 Install and sign in to the harnesses you want to cover before the drive:
 
 - Codex and Claude Code are required.
-- `antigravity`, `devin`, `gemini`, and `cursor-agent` are optional but expand the matrix. The drive records a missing or signed-out CLI as `blocked` and still verifies every installed bridge it can reach.
-- Devin Cloud uses the `devin` CLI for installation and the remote `/mcp` endpoint for the drive.
+- `antigravity`, `devin`, `gemini`, and `cursor-agent` are optional. If one is absent or signed out, the drive validates its package and runs its packaged hook and MCP commands without touching that harness's configuration.
+- Devin Cloud needs no CLI: the drive validates its package and drives the remote `/mcp` endpoint directly. The `devin` CLI is used only to verify its installer when present.
 
 ```sh
 verify=.agents/skills/verify-orrery-integrations/scripts/verify.sh
@@ -52,7 +54,7 @@ Pass the Orrery checkout path after `up` if it lives elsewhere. Capture the prin
 "$verify" doctor "$RUN_DIR"
 ```
 
-Require the Orrery readiness checks, an authenticated agent with access to the fixture project, a responding Mailpit, and Codex plus Claude Code logins. Review the remaining lines: `ok` means the harness CLI is present and signed in where the CLI exposes a status command; `blocked` means the optional harness is missing or signed out.
+Require the Orrery readiness checks, an authenticated agent with access to the fixture project, a responding Mailpit, and Codex plus Claude Code logins. Review the remaining lines: `ok` means the optional harness CLI is present and signed in where the CLI exposes a status command; `package-only` means the harness is absent or signed out and its package path will be used instead.
 
 ## Drive
 
@@ -60,7 +62,7 @@ Require the Orrery readiness checks, an authenticated agent with access to the f
 "$verify" drive "$RUN_DIR"
 ```
 
-The helper passes only the disposable key file to every CLI. It runs `pnpm run smoke:installed` against the fixture project, then checks Mailpit. The smoke installs each package through its own CLI, verifies MCP registration, exercises lifecycle reporting, and runs a real inbox flow through every installed bridge and the Devin Cloud remote endpoint. Require a coverage table with no hard errors and an inbox notification for this drive. Provider quota and account policy blocks are reported next to the dimension they blocked; they do not hide a failed install, a disconnected MCP server, or a failed bridge flow.
+The helper passes only the disposable key file to every CLI. It runs `pnpm run smoke:installed` against the fixture project, then checks Mailpit. The smoke installs each package through its CLI when available, otherwise validates the package and drives its hook and MCP commands directly, then checks MCP registration, lifecycle reporting, and a real inbox flow through every local bridge and the Devin Cloud remote endpoint. Require a coverage table with no hard errors and an inbox notification for this drive. Provider quota and account policy blocks are reported next to the dimension they blocked; they do not hide a failed install, a disconnected MCP server, or a failed bridge flow.
 
 Run `pnpm test` for manifest and transport regressions, including the inline key alias.
 
@@ -77,7 +79,7 @@ Run cleanup after every drive, including a failed drive.
 test -s "$RUN_DIR/evidence/versions.txt"
 ```
 
-Check that evidence from the attempted drive still exists. Cleanup stops the recorded server and removes the two owned containers and credential files. Keep the evidence directory. The smoke removes the temporary Codex and Claude marketplaces and uninstalls every Antigravity plugin, Devin plugin, and Gemini extension it installed; verify with each CLI's list command if a run was interrupted.
+Check that evidence from the attempted drive still exists. Cleanup stops the recorded server and removes the two owned containers and credential files. Keep the evidence directory. The smoke removes the temporary Codex and Claude marketplaces and uninstalls every Antigravity plugin, Devin plugin, and Gemini extension it installed; the `package` path touches no user configuration. Verify with each CLI's list command if a run was interrupted.
 
 ## Helpers
 

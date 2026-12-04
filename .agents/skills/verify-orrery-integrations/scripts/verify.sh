@@ -107,27 +107,27 @@ case "$mode" in
         if command -v antigravity >/dev/null 2>&1; then
           printf 'ok    Antigravity CLI %s\n' "$(antigravity --version)"
         else
-          printf 'blocked Antigravity CLI (not installed)\n'
+          printf 'package-only Antigravity CLI (not installed)\n'
         fi
         if command -v devin >/dev/null 2>&1 && devin auth status >/dev/null 2>&1; then
           printf 'ok    Devin CLI %s\n' "$(devin --version)"
         else
-          printf 'blocked Devin CLI (missing or signed out)\n'
+          printf 'package-only Devin CLI (missing or signed out)\n'
         fi
         if command -v gemini >/dev/null 2>&1; then
           printf 'ok    Gemini CLI %s\n' "$(gemini --version)"
         else
-          printf 'blocked Gemini CLI (not installed)\n'
+          printf 'package-only Gemini CLI (not installed)\n'
         fi
         if command -v cursor-agent >/dev/null 2>&1; then
           cursor_status="$(cursor-agent status 2>&1 || true)"
           if [[ "$cursor_status" == *"Not logged in"* ]]; then
-            printf 'blocked Cursor Agent (signed out)\n'
+            printf 'package-only Cursor Agent (signed out)\n'
           else
             printf 'ok    Cursor Agent %s\n' "$(cursor-agent --version)"
           fi
         else
-          printf 'blocked Cursor Agent (not installed)\n'
+          printf 'package-only Cursor Agent (not installed)\n'
         fi
       } | tee "$state/evidence/doctor.log"
     else

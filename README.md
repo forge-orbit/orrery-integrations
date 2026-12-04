@@ -198,7 +198,7 @@ node .agents/skills/verify-inbox-claim/scripts/check.mjs
 
 The checker requires 432 traces per Bridge Integration and per synced `shared/inbox-wait.mjs` (including every In-Process Integration copy). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
-Run the fresh-install smoke test before releasing. It needs the Codex and Claude Code CLIs signed in, a disposable Orrery instance with a scoped agent key file, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package through its own CLI, drives real MCP and inbox calls across Codex, Claude Code, Antigravity, Cursor, Devin, Gemini CLI, and Devin Cloud, checks lifecycle reporting, and removes the temporary installs. Antigravity, Devin, Gemini CLI, and Cursor Agent are optional: a missing or signed-out CLI is reported as `blocked`, while the installed bridges that are available still run.
+Run the fresh-install smoke test before releasing. It needs the Codex and Claude Code CLIs signed in, a disposable Orrery instance with a scoped agent key file, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package through its own CLI when available, drives real MCP and inbox calls across Codex, Claude Code, Antigravity, Cursor, Devin, Gemini CLI, and Devin Cloud, checks lifecycle reporting, and removes the temporary installs. You do not need the optional harness CLIs installed: a missing CLI takes a package-only path that validates its manifest and runs its packaged hook and MCP commands against the disposable server. Set `ORRERY_SMOKE_PACKAGE_ONLY=all` to force that path for every optional harness.
 
 ```sh
 export ORRERY_URL=http://localhost:PORT
@@ -207,7 +207,7 @@ export ORRERY_SMOKE_HUMAN_FILE=/path/to/disposable/human.json
 pnpm run smoke:installed WORKSPACE_ID PROJECT_ID
 ```
 
-The `Installed-package coverage` table records each dimension as `pass`, `registration`, `artifact`, `manifest`, or `explicit`. The last four are evidence levels used when a provider quota, account policy, or missing login blocks the model path; they are not install failures.
+The `Installed-package coverage` table records each dimension as `pass`, `package`, `registration`, `artifact`, or `explicit`. `package` means the CLI was absent or skipped and the packaged hook/MCP commands were exercised directly. The other non-`pass` levels are used when a provider quota, account policy, or missing login blocks the model path; they are not install failures.
 
 ## License
 

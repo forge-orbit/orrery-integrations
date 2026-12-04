@@ -47,8 +47,18 @@ const cleanupHooks = [];
 function mark(harness, checks) {
   coverage.set(harness, { ...(coverage.get(harness) ?? {}), ...checks });
 }
+const packageOnly = new Set((process.env.ORRERY_SMOKE_PACKAGE_ONLY ?? "")
+  .split(",").map((value) => value.trim()).filter(Boolean));
 function commandAvailable(name) {
   return spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).status === 0;
+}
+function cliUsable(harness, command) {
+  return !packageOnly.has("all") && !packageOnly.has(harness) && !packageOnly.has(command)
+    && commandAvailable(command);
+}
+function devinUsable() {
+  return cliUsable("devin", "devin")
+    && spawnSync("devin", ["auth", "status"], { encoding: "utf8" }).status === 0;
 }
 function providerBlocked(text) {
   return /quota|rate limit|RESOURCE_EXHAUSTED|usage limit|organization has disabled|no longer supported/i.test(text);
@@ -365,9 +375,29 @@ async function checkClaude() {
 }
 
 async function checkAntigravity() {
-  if (!commandAvailable("antigravity")) {
-    mark("antigravity", { install: "blocked", mcp: "blocked", lifecycle: "blocked" });
-    console.log("Antigravity blocked: antigravity CLI is not on PATH.");
+  if (!cliUsable("antigravity", "antigravity")) {
+    const root = join(repoRoot, "harnesses", "antigravity");
+    const manifest = JSON.parse(await readFile(join(root, "plugin.json"), "utf8"));
+    const mcp = JSON.parse(await readFile(join(root, "mcp_config.json"), "utf8"));
+    const hooks = JSON.parse(await readFile(join(root, "hooks.json"), "utf8"));
+    assert.equal(manifest.name, "orrery");
+    assert.equal(mcp.mcpServers.orrery.args[0], "${PLUGIN_ROOT}/scripts/mcp-stdio.mjs");
+    assert.equal(mcp.mcpServers.orrery.tools.orrery_wait_for_input.eager, true);
+    assert.match(hooks.orrery.PreToolUse[0].hooks[0].command, /--stdout=decision-allow/);
+    assert.match(hooks.orrery.Stop[0].command, /--stdout=empty-json/);
+    const nativeSessionId = `smoke-antigravity-${market}`;
+    await checkHookArtifact({
+      harness: "antigravity",
+      script: join(root, "scripts", "report-hook.mjs"),
+      args: ["--stdout=empty-json"],
+      nativeSessionId,
+      payloads: [
+        { payload: { conversationId: nativeSessionId, hookEventName: "SessionStart" }, stdout: "{}" },
+        { payload: { conversationId: nativeSessionId, hookEventName: "Stop", fullyIdle: true }, stdout: "{}" },
+      ],
+    });
+    mark("antigravity", { install: "package", mcp: "artifact", lifecycle: "artifact" });
+    console.log("Antigravity package validated and its hook artifact reported an ended run; the CLI was not installed or touched.");
     return;
   }
   const root = join(repoRoot, "harnesses", "antigravity");
@@ -430,9 +460,29 @@ async function checkAntigravity() {
 }
 
 async function checkDevin() {
-  if (!commandAvailable("devin")) {
-    mark("devin", { install: "blocked", mcp: "blocked", lifecycle: "blocked" });
-    console.log("Devin blocked: devin CLI is not on PATH.");
+  if (!devinUsable()) {
+    const root = join(repoRoot, "harnesses", "devin");
+    const manifest = JSON.parse(await readFile(join(root, ".devin-plugin/plugin.json"), "utf8"));
+    const mcp = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8"));
+    const hooks = JSON.parse(await readFile(join(root, "hooks.json"), "utf8"));
+    assert.equal(manifest.name, "orrery");
+    assert.deepEqual(manifest.platforms, ["local"]);
+    assert.equal(mcp.mcpServers.orrery.args[0], "${PLUGIN_ROOT}/scripts/mcp-stdio.mjs");
+    assert.match(hooks.SessionStart[0].hooks[0].command, /--stdout=none/);
+    assert.match(hooks.SessionEnd[0].hooks[0].command, /--stdout=none/);
+    const nativeSessionId = `smoke-devin-${market}`;
+    await checkHookArtifact({
+      harness: "devin",
+      script: join(root, "scripts", "report-hook.mjs"),
+      args: ["--stdout=none"],
+      nativeSessionId,
+      payloads: [
+        { payload: { hook_event_name: "SessionStart", session_id: nativeSessionId } },
+        { payload: { hook_event_name: "SessionEnd", session_id: nativeSessionId } },
+      ],
+    });
+    mark("devin", { install: "package", mcp: "artifact", lifecycle: "artifact" });
+    console.log("Devin package validated and its hook artifact reported an ended run; the CLI was not installed or touched.");
     return;
   }
   const root = join(repoRoot, "harnesses", "devin");
@@ -477,9 +527,29 @@ async function checkDevin() {
 
 async function checkGemini() {
   console.log("Checking Gemini CLI extension...");
-  if (!commandAvailable("gemini")) {
-    mark("gemini-cli", { install: "blocked", mcp: "blocked", lifecycle: "blocked" });
-    console.log("Gemini CLI blocked: gemini is not on PATH.");
+  if (!cliUsable("gemini", "gemini")) {
+    const root = join(repoRoot, "harnesses", "gemini-cli");
+    const manifest = JSON.parse(await readFile(join(root, "gemini-extension.json"), "utf8"));
+    const hooks = JSON.parse(await readFile(join(root, "hooks/hooks.json"), "utf8"));
+    assert.equal(manifest.name, "orrery");
+    assert.equal(manifest.mcpServers.orrery.args[0], "${extensionPath}/scripts/mcp-stdio.mjs");
+    assert.equal(manifest.mcpServers.orrery.env.ORRERY_URL, "$ORRERY_URL");
+    assert.ok(manifest.settings.some((setting) => setting.envVar === "ORRERY_URL"));
+    assert.match(hooks.hooks.SessionStart[0].hooks[0].command, /--stdout=empty-json/);
+    assert.match(hooks.hooks.SessionEnd[0].hooks[0].command, /--stdout=empty-json/);
+    const nativeSessionId = `smoke-gemini-${market}`;
+    await checkHookArtifact({
+      harness: "gemini-cli",
+      script: join(root, "scripts", "report-hook.mjs"),
+      args: ["--stdout=empty-json"],
+      nativeSessionId,
+      payloads: [
+        { payload: { hook_event_name: "SessionStart", session_id: nativeSessionId }, stdout: "{}" },
+        { payload: { hook_event_name: "SessionEnd", session_id: nativeSessionId }, stdout: "{}" },
+      ],
+    });
+    mark("gemini-cli", { install: "package", mcp: "artifact", lifecycle: "artifact" });
+    console.log("Gemini CLI extension validated and its hook artifact reported an ended run; the CLI was not installed or touched.");
     return;
   }
   const root = join(repoRoot, "harnesses", "gemini-cli");
@@ -525,15 +595,25 @@ async function checkCursor() {
       { payload: { hook_event_name: "sessionEnd", conversation_id: nativeSessionId }, stdout: "{}" },
     ],
   });
-  mark("cursor", { install: "manifest", mcp: "artifact", lifecycle: "artifact" });
+  mark("cursor", { install: "package", mcp: "artifact", lifecycle: "artifact" });
   console.log("Cursor plugin manifest validated and the installed hook artifact reported an ended run; no cursor-agent login was used.");
 }
 
 async function checkDevinCloud() {
   console.log("Checking Devin Cloud remote MCP...");
-  if (!commandAvailable("devin")) {
-    mark("devin-cloud", { install: "blocked", mcp: "blocked", inbox: "blocked" });
-    console.log("Devin Cloud blocked: devin CLI is not on PATH.");
+  if (!devinUsable()) {
+    const root = join(repoRoot, "harnesses", "devin-cloud");
+    const manifest = JSON.parse(await readFile(join(root, ".devin-plugin/plugin.json"), "utf8"));
+    const mcp = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8"));
+    const skill = await readFile(join(root, "skills", "orrery-workflow", "SKILL.md"), "utf8");
+    assert.equal(manifest.name, "orrery-cloud");
+    assert.deepEqual(manifest.platforms, ["cloud"]);
+    assert.equal(mcp.mcpServers.orrery.url, "${ORRERY_URL}/mcp");
+    assert.equal(mcp.mcpServers.orrery.headers.Authorization, "Bearer ${ORRERY_TOKEN}");
+    assert.match(skill, /orrery_run_checkin/);
+    await checkRemoteInbox();
+    mark("devin-cloud", { install: "package", mcp: "pass", inbox: "pass", lifecycle: "explicit" });
+    console.log("Devin Cloud package validated and its remote MCP completed a check-in workflow; the CLI was not installed or touched.");
     return;
   }
   const root = join(repoRoot, "harnesses", "devin-cloud");
@@ -582,16 +662,22 @@ try {
   await checkCursor();
   await checkDevinCloud();
 
+  const bridgePathFor = (harness, installedPath, sourcePath) =>
+    coverage.get(harness)?.install === "pass" ? installedPath : sourcePath;
   const bridges = [
     ["claude-code", claudeBridge],
-    ["antigravity", join(homedir(), ".gemini", "config", "plugins", "orrery", "scripts", "mcp-stdio.mjs")],
+    ["antigravity", bridgePathFor("antigravity",
+      join(homedir(), ".gemini", "config", "plugins", "orrery", "scripts", "mcp-stdio.mjs"),
+      join(repoRoot, "harnesses", "antigravity", "scripts", "mcp-stdio.mjs"))],
     ["cursor", join(repoRoot, "harnesses", "cursor", "scripts", "mcp-stdio.mjs")],
     ["devin", join(repoRoot, "harnesses", "devin", "scripts", "mcp-stdio.mjs")],
-    ["gemini-cli", join(homedir(), ".gemini", "extensions", "orrery", "scripts", "mcp-stdio.mjs")],
+    ["gemini-cli", bridgePathFor("gemini-cli",
+      join(homedir(), ".gemini", "extensions", "orrery", "scripts", "mcp-stdio.mjs"),
+      join(repoRoot, "harnesses", "gemini-cli", "scripts", "mcp-stdio.mjs"))],
   ];
   for (const [harness, bridgePath] of bridges) {
     const install = coverage.get(harness)?.install;
-    if (install !== "pass" && install !== "manifest") continue;
+    if (install !== "pass" && install !== "package") continue;
     console.log(`Checking ${harness} installed bridge inbox...`);
     await checkBridgeInbox({ harness, bridgePath, label: harness });
     mark(harness, { inbox: "pass" });

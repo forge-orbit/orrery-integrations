@@ -15,8 +15,8 @@ Have an agent claim an issue, call `ask_for_input`, and use `orrery_wait_for_inp
 Run `scripts/verify.sh drive "$RUN_DIR"` from the main skill. The smoke answers through the seeded human and then checks the issue body, status, and `needsInput`:
 
 - **Codex**: the native app-server calls the installed bridge through `orrery_wait_for_input`.
-- **Claude Code, Antigravity, Cursor, Devin, Gemini CLI**: the drive spawns each installed `mcp-stdio.mjs` from the location its CLI installed, calls `orrery_wait_for_input`, and verifies the reply. The installed bridge is the artifact under test; the model path may be blocked separately.
-- **Devin Cloud**: the remote Streamable HTTP endpoint has no `orrery_wait_for_input`; the drive follows the bundled workflow skill and polls `list_issue_questions` until the human answers.
+- **Claude Code, Antigravity, Cursor, Devin, Gemini CLI**: the drive spawns each local `mcp-stdio.mjs` from the CLI install location when available, otherwise from the package, calls `orrery_wait_for_input`, and verifies the reply. The bridge is the artifact under test; the CLI or model path may be unavailable.
+- **Devin Cloud**: the remote Streamable HTTP endpoint has no `orrery_wait_for_input`; the drive follows the bundled workflow skill and polls `list_issue_questions` until the human answers. No `devin` CLI is required.
 
 Require the coverage table's `inbox=pass` for every local Integration and for Devin Cloud, plus the associated Mailpit message in `notification.json`.
 
