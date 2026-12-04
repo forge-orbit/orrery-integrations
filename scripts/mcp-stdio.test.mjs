@@ -16,7 +16,14 @@ import { fileURLToPath } from "node:url";
 
 const credential = "integration-test-agent-key";
 const diskCredential = "integration-test-disk-key";
-const BRIDGE_INTEGRATIONS = ["claude-code", "codex"];
+const BRIDGE_INTEGRATIONS = ["claude-code", "codex", "antigravity"];
+/** Each harness's own MCP configuration file name, read exactly as the harness reads it. */
+const MCP_CONFIG_FILES = {
+  "claude-code": ".mcp.json",
+  codex: ".mcp.json",
+  // Antigravity loads `mcp_config.json` and ignores `.mcp.json` entirely.
+  antigravity: "mcp_config.json",
+};
 /** Variables a harness always passes through, independent of `env_vars`. */
 const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 
@@ -92,7 +99,9 @@ function childEnv(config, env) {
 /** Spawn the packaged MCP command exactly as the harness manifest declares it. */
 async function spawnBridge(t, harness, env) {
   const root = harnessRoot(harness);
-  const config = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")).mcpServers.orrery;
+  const configFile = MCP_CONFIG_FILES[harness];
+  assert.ok(configFile !== undefined, `no MCP configuration file declared for ${harness}`);
+  const config = JSON.parse(await readFile(join(root, configFile), "utf8")).mcpServers.orrery;
   const args = config.args.map((arg) => expandPathVariables(arg, root.replace(/\/$/, "")));
   const childEnvVars = childEnv(config, env);
   const child = spawn(config.command, args, {

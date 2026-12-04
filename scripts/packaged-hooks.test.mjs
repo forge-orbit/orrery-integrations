@@ -30,13 +30,57 @@ const FORBIDDEN_MARKERS = [
   "PRIVATE_TOOL_RESPONSE_MARKER",
   "PRIVATE_PROMPT_MARKER",
   "PRIVATE_ANSWER_MARKER",
+  "PRIVATE_ARTIFACT_MARKER",
   "/home/private/transcript.jsonl",
 ];
+
+/** A snake_case payload as Claude Code and Codex send it. */
+function snakeCasePayload(event, extra = {}) {
+  return JSON.stringify({
+    hook_event_name: event,
+    session_id: SESSION,
+    model: "contract-model-1",
+    harness_version: "9.9.9",
+    cwd: "/home/private/workspace",
+    transcript_path: "/home/private/transcript.jsonl",
+    tool_input: { prompt: "PRIVATE_TOOL_INPUT_MARKER" },
+    tool_response: { content: "PRIVATE_TOOL_RESPONSE_MARKER" },
+    prompt: "PRIVATE_PROMPT_MARKER",
+    last_assistant_message: "PRIVATE_ANSWER_MARKER",
+    ...extra,
+  });
+}
+
+/**
+ * A camelCase payload as Antigravity sends it. `Stop` defaults to the terminal
+ * case (`fullyIdle: true`); the non-idle branches are covered by dedicated tests.
+ */
+function camelCasePayload(event, extra = {}) {
+  return JSON.stringify({
+    hookEventName: event,
+    conversationId: SESSION,
+    modelName: "contract-model-1",
+    cwd: "/home/private/workspace",
+    workspacePaths: ["/home/private/workspace"],
+    transcriptPath: "/home/private/transcript.jsonl",
+    artifactDirectoryPath: "/home/private/PRIVATE_ARTIFACT_MARKER",
+    lastUserInput: "PRIVATE_PROMPT_MARKER",
+    stepIdx: 19,
+    toolCall: { id: "toolu_01", name: "run_command", args: { CommandLine: "PRIVATE_TOOL_INPUT_MARKER" } },
+    error: "PRIVATE_TOOL_RESPONSE_MARKER",
+    fullyIdle: true,
+    ...extra,
+  });
+}
 
 const INTEGRATIONS = [
   {
     id: "claude-code",
+    hooksPath: "hooks/hooks.json",
+    groupKeys: ["hooks"],
     rootVariable: "${CLAUDE_PLUGIN_ROOT}",
+    cwd: "workspace",
+    payload: snakeCasePayload,
     events: {
       SessionStart: "run_started",
       UserPromptSubmit: "run_started",
@@ -49,7 +93,11 @@ const INTEGRATIONS = [
   },
   {
     id: "codex",
+    hooksPath: "hooks/hooks.json",
+    groupKeys: ["hooks"],
     rootVariable: "${PLUGIN_ROOT}",
+    cwd: "workspace",
+    payload: snakeCasePayload,
     events: {
       SessionStart: "run_started",
       SessionEnd: "run_ended",
@@ -60,10 +108,35 @@ const INTEGRATIONS = [
       SubagentStop: "child_ended",
     },
   },
+  {
+    id: "antigravity",
+    // Antigravity reads a plugin-root `hooks.json` whose top-level keys are named
+    // hook groups, runs commands with cwd = <plugin-root>, and therefore needs
+    // relative script paths instead of a plugin-root path variable.
+    hooksPath: "hooks.json",
+    groupKeys: ["orrery"],
+    rootVariable: null,
+    cwd: "plugin-root",
+    payload: camelCasePayload,
+    events: {
+      SessionStart: "run_started",
+      PreInvocation: "run_started",
+      PostInvocation: "run_heartbeat",
+      PreToolUse: "run_heartbeat",
+      PostToolUse: "run_heartbeat",
+      // The default payload is fully idle, which is the only run-ending Stop.
+      Stop: "run_ended",
+    },
+  },
 ];
 
 function harnessRoot(id) {
   return fileURLToPath(new URL(`../harnesses/${id}/`, import.meta.url)).replace(/\/$/, "");
+}
+
+/** Where this harness actually runs its hook commands. */
+function hookCwd(integration) {
+  return integration.cwd === "plugin-root" ? harnessRoot(integration.id) : null;
 }
 
 /** Split a manifest command string into argv, honouring quotes and escapes. */
@@ -103,17 +176,24 @@ function tokenize(command) {
   return tokens;
 }
 
-/** Every declared hook command in a Bridge Integration's real hooks.json. */
+/** Every declared hook command in a Bridge Integration's real hook configuration. */
 async function declaredHooks(integration) {
   const root = harnessRoot(integration.id);
-  const config = JSON.parse(await readFile(join(root, "hooks", "hooks.json"), "utf8"));
+  const config = JSON.parse(await readFile(join(root, integration.hooksPath), "utf8"));
+  let groups = config;
+  for (const key of integration.groupKeys) groups = groups[key];
+  assert.ok(groups !== null && typeof groups === "object",
+    `${integration.id} must declare a hook group at ${[...integration.groupKeys].join(".")}`);
   const declared = [];
-  for (const [event, groups] of Object.entries(config.hooks)) {
-    for (const group of groups) {
-      for (const hook of group.hooks) {
+  for (const [event, entries] of Object.entries(groups)) {
+    for (const entry of entries) {
+      // Antigravity wraps tool events in `{ matcher, hooks }` and leaves session,
+      // invocation, and stop events as a flat handler array.
+      const handlers = Array.isArray(entry.hooks) ? entry.hooks : [entry];
+      for (const hook of handlers) {
         assert.equal(hook.type, "command", `${integration.id} ${event} must be a command hook`);
         const tokens = tokenize(hook.command).map((token) =>
-          token.replaceAll(integration.rootVariable, root));
+          integration.rootVariable === null ? token : token.replaceAll(integration.rootVariable, root));
         assert.ok(tokens.some((token) => token.endsWith("/scripts/report-hook.mjs")),
           `${integration.id} ${event} must invoke scripts/report-hook.mjs`);
         declared.push({ event, argv: tokens });
@@ -161,13 +241,20 @@ async function startOrrery(t, respond = (request, response, body) => {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, received };
 }
 
-/** Spawn one declared hook command in a workspace directory, never the Integration root. */
-async function runHookCommand(t, argv, { stdin = "", env = {} } = {}) {
-  const workspace = await mkdtemp(join(tmpdir(), "orrery-hook-workspace-"));
-  t.after(() => rm(workspace, { recursive: true, force: true }));
+/**
+ * Spawn one declared hook command in the harness's real working directory: a
+ * throwaway workspace for harnesses that resolve the script by path variable, or
+ * the Integration root for Antigravity, whose commands are relative.
+ */
+async function runHookCommand(t, argv, { stdin = "", env = {}, cwd = null } = {}) {
+  let directory = cwd;
+  if (directory === null) {
+    directory = await mkdtemp(join(tmpdir(), "orrery-hook-workspace-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+  }
   const started = Date.now();
   const child = spawn(argv[0], argv.slice(1), {
-    cwd: workspace,
+    cwd: directory,
     env: { PATH: process.env.PATH, ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -184,22 +271,6 @@ async function runHookCommand(t, argv, { stdin = "", env = {} } = {}) {
   child.stdin.end(stdin);
   const code = await closed;
   return { code, stdout, stderr, elapsed: Date.now() - started };
-}
-
-function hookPayload(event, extra = {}) {
-  return JSON.stringify({
-    hook_event_name: event,
-    session_id: SESSION,
-    model: "contract-model-1",
-    harness_version: "9.9.9",
-    cwd: "/home/private/workspace",
-    transcript_path: "/home/private/transcript.jsonl",
-    tool_input: { prompt: "PRIVATE_TOOL_INPUT_MARKER" },
-    tool_response: { content: "PRIVATE_TOOL_RESPONSE_MARKER" },
-    prompt: "PRIVATE_PROMPT_MARKER",
-    last_assistant_message: "PRIVATE_ANSWER_MARKER",
-    ...extra,
-  });
 }
 
 /** A config.json fixture whose key file lives outside the workspace cwd. */
@@ -246,7 +317,8 @@ for (const integration of INTEGRATIONS) {
       for (const hook of hooks) {
         const { baseUrl, received } = await startOrrery(t);
         const result = await runHookCommand(t, hook.argv, {
-          stdin: hookPayload(hook.event),
+          cwd: hookCwd(integration),
+          stdin: integration.payload(hook.event),
           env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
         });
         assert.equal(result.code, 0, `${hook.event} must exit 0 (stderr: ${result.stderr})`);
@@ -271,7 +343,8 @@ for (const integration of INTEGRATIONS) {
       const { configFile } = await configFixture(t, baseUrl);
       const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: { ORRERY_CONFIG_FILE: configFile },
       });
       assert.equal(result.code, 0);
@@ -285,7 +358,8 @@ for (const integration of INTEGRATIONS) {
     const { configFile } = await configFixture(t, baseUrl, "/orrery");
     const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
     const result = await runHookCommand(t, hook.argv, {
-      stdin: hookPayload("SessionStart"),
+      cwd: hookCwd(integration),
+      stdin: integration.payload("SessionStart"),
       env: { ORRERY_CONFIG_FILE: configFile },
     });
     assert.equal(result.code, 0);
@@ -301,7 +375,8 @@ for (const integration of INTEGRATIONS) {
     });
     const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
     const result = await runHookCommand(t, hook.argv, {
-      stdin: hookPayload("SessionStart"),
+      cwd: hookCwd(integration),
+      stdin: integration.payload("SessionStart"),
       env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
     });
     assert.equal(result.code, 0);
@@ -328,7 +403,8 @@ for (const integration of INTEGRATIONS) {
         { ORRERY_AGENT_KEY_FILE: envKeyFile },
       ]) {
         const result = await runHookCommand(t, hook.argv, {
-          stdin: hookPayload("SessionStart"),
+          cwd: hookCwd(integration),
+          stdin: integration.payload("SessionStart"),
           env: { ...env, ORRERY_CONFIG_FILE: configFile },
         });
         assert.equal(result.code, 0);
@@ -344,7 +420,8 @@ for (const integration of INTEGRATIONS) {
       t.after(() => rm(dir, { recursive: true, force: true }));
       const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
       });
       assert.equal(result.code, 0);
@@ -363,14 +440,16 @@ for (const integration of INTEGRATIONS) {
         response.end('{"error":"boom"}');
       });
       const errored = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: { ORRERY_URL: failing.baseUrl, ORRERY_API_KEY: ENV_KEY },
       });
       assert.equal(errored.code, 0);
       assert.equal(errored.stdout, expected);
 
       const unreachable = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
       });
       assert.equal(unreachable.code, 0);
@@ -379,7 +458,8 @@ for (const integration of INTEGRATIONS) {
       // A server that accepts the connection but never answers must not stall the session.
       const stalled = await startOrrery(t, () => {});
       const timedOut = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: { ORRERY_URL: stalled.baseUrl, ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
       });
       assert.equal(timedOut.code, 0);
@@ -394,7 +474,8 @@ for (const integration of INTEGRATIONS) {
       const traceFile = join(dir, "trace.jsonl");
       const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
       const result = await runHookCommand(t, hook.argv, {
-        stdin: hookPayload("SessionStart"),
+        cwd: hookCwd(integration),
+        stdin: integration.payload("SessionStart"),
         env: {
           ORRERY_URL: "http://127.0.0.1:1",
           ORRERY_API_KEY: ENV_KEY,
@@ -424,13 +505,10 @@ for (const integration of INTEGRATIONS) {
       const [hook] = hooks.filter((entry) => entry.event === "SessionStart");
       // 2 MiB of an otherwise valid payload: the strict cap truncates it, so the
       // JSON is malformed and nothing is reported. The session still proceeds.
-      const oversized = JSON.stringify({
-        hook_event_name: "SessionStart",
-        session_id: SESSION,
-        padding: "A".repeat(2 * 1024 * 1024),
-      });
+      const oversized = integration.payload("SessionStart", { padding: "A".repeat(2 * 1024 * 1024) });
       assert.ok(Buffer.byteLength(oversized) > 1024 * 1024);
       const result = await runHookCommand(t, hook.argv, {
+        cwd: hookCwd(integration),
         stdin: oversized,
         env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
       });
@@ -448,9 +526,10 @@ for (const integration of INTEGRATIONS) {
       for (const mode of Object.keys(STDOUT_TEXT)) {
         const argv = hook.argv.filter((token) => !token.startsWith("--stdout="));
         argv.push(`--stdout=${mode}`);
-        for (const stdin of ["", "{not json", "[]", "null", hookPayload("PreToolUse")]) {
+        for (const stdin of ["", "{not json", "[]", "null", integration.payload("PreToolUse")]) {
           // Unconfigured on purpose: the stdout contract must not depend on delivery.
           const result = await runHookCommand(t, argv, {
+            cwd: hookCwd(integration),
             stdin,
             env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
           });
@@ -463,11 +542,157 @@ for (const integration of INTEGRATIONS) {
     });
 }
 
+const ANTIGRAVITY = INTEGRATIONS.find((integration) => integration.id === "antigravity");
+const antigravityHooks = await declaredHooks(ANTIGRAVITY);
+const antigravityHook = (event) => {
+  const [hook] = antigravityHooks.filter((entry) => entry.event === event);
+  assert.ok(hook !== undefined, `antigravity must declare a ${event} hook`);
+  return hook;
+};
+
+test("antigravity hook commands stay relative and resolve only from the plugin-root cwd", () => {
+  // Antigravity runs hook commands with cwd = <plugin-root>, so a relative path
+  // is correct and ${PLUGIN_ROOT} would be wrong. Spawning from anywhere else
+  // must fail, which is why the seam above pins cwd to the Integration root.
+  for (const hook of antigravityHooks) {
+    assert.deepEqual(hook.argv.slice(0, 2), ["node", "./scripts/report-hook.mjs"], hook.event);
+    assert.ok(!hook.argv.some((token) => token.includes("PLUGIN_ROOT")), hook.event);
+  }
+});
+
+test("antigravity PreToolUse answers allow JSON even when stdin is empty or malformed",
+  { timeout: 20_000 }, async (t) => {
+    const hook = antigravityHook("PreToolUse");
+    assert.equal(declaredStdoutMode(hook.argv), "decision-allow");
+    const dir = await mkdtemp(join(tmpdir(), "orrery-hook-antigravity-allow-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    // Unconfigured and unreachable on purpose: PreToolUse gates tool execution,
+    // so its answer must never depend on delivery.
+    for (const env of [
+      { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+      { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
+    ]) {
+      for (const stdin of ["", "{not json", "[]", "null", "{\"hookEventName\":\"PreToolUse\"}"]) {
+        const result = await runHookCommand(t, hook.argv, {
+          cwd: hookCwd(ANTIGRAVITY),
+          stdin,
+          env,
+        });
+        assert.equal(result.code, 0, `stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stdout, '{"decision":"allow"}\n', `stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stderr, "");
+      }
+    }
+  });
+
+test("antigravity non-permission hooks answer an empty JSON object on malformed stdin",
+  { timeout: 20_000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "orrery-hook-antigravity-empty-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    for (const hook of antigravityHooks) {
+      if (hook.event === "PreToolUse") continue;
+      assert.equal(declaredStdoutMode(hook.argv), "empty-json", hook.event);
+      for (const stdin of ["", "{not json", "null"]) {
+        const result = await runHookCommand(t, hook.argv, {
+          cwd: hookCwd(ANTIGRAVITY),
+          stdin,
+          env: { ORRERY_CONFIG_FILE: join(dir, "config.json") },
+        });
+        assert.equal(result.code, 0, `${hook.event} stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stdout, "{}\n", `${hook.event} stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stderr, "");
+      }
+    }
+  });
+
+test("antigravity Stop ends the run only when the agent is fully idle", { timeout: 10_000 }, async (t) => {
+  const hook = antigravityHook("Stop");
+  const { baseUrl, received } = await startOrrery(t);
+  for (const [extra, expected] of [
+    [{ fullyIdle: true }, "run_ended"],
+    [{ fullyIdle: false }, "run_heartbeat"],
+    // A non-boolean or absent `fullyIdle` must never be read as idle.
+    [{ fullyIdle: "true" }, "run_heartbeat"],
+    [{ fullyIdle: undefined }, "run_heartbeat"],
+  ]) {
+    const result = await runHookCommand(t, hook.argv, {
+      cwd: hookCwd(ANTIGRAVITY),
+      stdin: camelCasePayload("Stop", extra),
+      env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "{}\n");
+    assert.equal(assertPrivacy(received.at(-1).body).event, expected, JSON.stringify(extra));
+  }
+  assert.equal(received.length, 4);
+});
+
+test("antigravity revives an ended run on PreInvocation so turn 2 is not lost",
+  { timeout: 20_000 }, async (t) => {
+    // Antigravity has no SessionEnd, so a fully idle Stop ends the run. Orrery
+    // never revives an explicitly ended run on a heartbeat, so the turn-start
+    // hook must send run_started or every later turn would stay invisible.
+    const { baseUrl, received } = await startOrrery(t);
+    const env = { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY };
+    const turns = [
+      ["SessionStart", {}, "run_started"],
+      ["PreInvocation", { invocationNum: 0 }, "run_started"],
+      ["PostInvocation", { invocationNum: 0 }, "run_heartbeat"],
+      ["Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", fullyIdle: true }, "run_ended"],
+      ["PreInvocation", { invocationNum: 0 }, "run_started"],
+      ["PostInvocation", { invocationNum: 0 }, "run_heartbeat"],
+      ["Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", fullyIdle: false }, "run_heartbeat"],
+    ];
+    for (const [event, extra] of turns) {
+      const hook = antigravityHook(event);
+      const result = await runHookCommand(t, hook.argv, {
+        cwd: hookCwd(ANTIGRAVITY),
+        stdin: camelCasePayload(event, extra),
+        env,
+      });
+      assert.equal(result.code, 0, `${event} must exit 0 (stderr: ${result.stderr})`);
+    }
+    assert.deepEqual(
+      received.map((request) => assertPrivacy(request.body).event),
+      turns.map(([, , expected]) => expected),
+    );
+    for (const request of received) {
+      assert.deepEqual(JSON.parse(request.body).runKey, {
+        harness: "antigravity",
+        nativeSessionId: SESSION,
+      });
+    }
+  });
+
+test("antigravity reads only allowlisted camelCase metadata", { timeout: 10_000 }, async (t) => {
+  const { baseUrl, received } = await startOrrery(t);
+  const hook = antigravityHook("PostToolUse");
+  const result = await runHookCommand(t, hook.argv, {
+    cwd: hookCwd(ANTIGRAVITY),
+    stdin: camelCasePayload("PostToolUse"),
+    env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+  });
+  assert.equal(result.code, 0);
+  assert.equal(received.length, 1);
+  const sent = assertPrivacy(received[0].body);
+  assert.deepEqual(Object.keys(sent).toSorted(), [
+    "at", "event", "harnessVersion", "model", "runId", "runKey", "schema",
+  ]);
+  // Antigravity reports no harness version, so it must stay null, never invented.
+  assert.equal(sent.harnessVersion, null);
+  assert.equal(sent.model, "contract-model-1");
+  // `lastUserInput`, `transcriptPath`, `artifactDirectoryPath`, `toolCall.args`,
+  // and `error` are never read: assertPrivacy already proves no marker leaked.
+  for (const field of ["lastUserInput", "transcriptPath", "artifactDirectoryPath", "toolCall", "error"]) {
+    assert.ok(!received[0].body.includes(field), `${field} must never be forwarded`);
+  }
+});
+
 test("an unknown stdout mode falls back to writing nothing", { timeout: 10_000 }, async (t) => {
   const root = harnessRoot("claude-code");
   const result = await runHookCommand(t, [
     "node", join(root, "scripts", "report-hook.mjs"), "--stdout=not-a-mode",
-  ], { stdin: hookPayload("Stop"), env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY } });
+  ], { stdin: snakeCasePayload("Stop"), env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY } });
   assert.equal(result.code, 0);
   assert.equal(result.stdout, "");
 });

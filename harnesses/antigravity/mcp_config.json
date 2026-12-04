@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "orrery": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-stdio.mjs"],
+      "timeoutSeconds": 180,
+      "tools": {
+        "orrery_wait_for_input": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
