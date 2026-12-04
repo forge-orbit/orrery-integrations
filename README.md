@@ -167,7 +167,7 @@ Requires Node.js 22+ and zero external dependencies.
 pnpm test        # or: npm test
 ```
 
-The Bridge Integrations share three canonical runtime modules in `shared/` (`credentials.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`). Each Integration carries a verbatim copy in its `scripts/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
+The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; In-Process Integrations receive the three modules they import). Each Integration carries a verbatim copy in its `scripts/` or `src/shared/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
 
 ```sh
 pnpm sync:shared
@@ -196,7 +196,7 @@ Verify the inbox wait and claim-lease fence across every bundled bridge:
 node .agents/skills/verify-inbox-claim/scripts/check.mjs
 ```
 
-The checker requires 432 traces per Bridge Integration (all six). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
+The checker requires 432 traces per Bridge Integration and per synced `shared/inbox-wait.mjs` (including every In-Process Integration copy). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
 Run the fresh-install smoke test before releasing. It needs Codex and Claude Code CLI sign-in, a disposable Orrery instance with a scoped agent key, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package into a temporary marketplace, drives real MCP and inbox calls, checks lifecycle reporting, and removes the temporary installs.
 

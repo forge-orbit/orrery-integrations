@@ -3,8 +3,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const SKILL_SCRIPTS = dirname(fileURLToPath(import.meta.url));
 
 const placements = ["before question read", "before claim inspection", "before renewal", "after renewal"];
 const schedules = [
@@ -112,7 +115,11 @@ async function check(adapter) {
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const child = spawn(process.execPath, [resolve(adapter)], {
+  const inProcess = basename(adapter) === "inbox-wait.mjs";
+  const command = inProcess
+    ? [resolve(SKILL_SCRIPTS, "in-process-adapter.mjs"), resolve(adapter)]
+    : [resolve(adapter)];
+  const child = spawn(process.execPath, command, {
     env: { ORRERY_URL: `http://127.0.0.1:${server.address().port}`, ORRERY_API_KEY: "bounded-check-key" },
     stdio: ["pipe", "pipe", "inherit"],
     signal: AbortSignal.timeout(30_000),
@@ -173,15 +180,19 @@ async function check(adapter) {
 
 function discoverAdapters() {
   const harnessesDir = resolve("harnesses");
-  const found = [];
+  const found = new Set();
   for (const entry of readdirSync(harnessesDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const rel = join("harnesses", entry.name, "scripts", "mcp-stdio.mjs");
-    if (existsSync(resolve(rel))) found.push(rel);
+    const bundled = join("harnesses", entry.name, "scripts", "mcp-stdio.mjs");
+    if (existsSync(resolve(bundled))) found.add(bundled);
+    const inProcess = join("harnesses", entry.name, "src", "shared", "inbox-wait.mjs");
+    if (existsSync(resolve(inProcess))) found.add(inProcess);
   }
-  found.sort();
-  assert.ok(found.length >= 2, `Expected at least 2 bundled MCP bridges under harnesses/, found ${found.length}`);
-  return found;
+  const shared = join("shared", "inbox-wait.mjs");
+  if (existsSync(resolve(shared))) found.add(shared);
+  const adapters = [...found].sort();
+  assert.ok(adapters.length >= 2, `Expected at least 2 inbox wait adapters, found ${adapters.length}`);
+  return adapters;
 }
 
 const adapters = process.argv.slice(2);

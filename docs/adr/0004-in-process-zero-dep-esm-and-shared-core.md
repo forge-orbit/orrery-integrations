@@ -1,0 +1,28 @@
+# In-process zero-dependency ESM Integrations on a four-module shared core
+
+Status: accepted
+
+Wave 2 adds In-Process Integrations (`harnesses/pi/`, `harnesses/opencode/`) that load directly inside a Harness's native SDK runtime. They subscribe to lifecycle events in process, register Orrery's remote `/mcp` endpoint programmatically, and expose `orrery_wait_for_input` without a stdio proxy. They must inherit the same Credential Source (ADR 0001) and the same formally verified lease fence as every Bridge Integration.
+
+## Decision
+
+- **In-Process Integrations ship zero-runtime-dependency ESM.** A package is `.mjs` source plus hand-written `.d.ts` declarations. The Harness SDK is a host-provided `peerDependencies` entry; nothing is bundled, installed, or transpiled to run the package. Root `pnpm test` (or `npm test`) executes the source directly on Node 22+ with no build step and no `node_modules` install.
+- **The canonical `shared/` core has four zero-dependency modules:** `credentials.mjs`, `inbox-wait.mjs`, `hook-runtime.mjs`, and `mcp-stdio.mjs`. `inbox-wait.mjs` owns the Streamable HTTP `/mcp` caller (`createMcpClient`, `parseMcpResponse`) and the fenced `waitForInput` state machine (`WAIT_TOOL_SCHEMA`, `toolResult`). `mcp-stdio.mjs` imports it instead of owning a second copy. `hook-runtime.mjs` also exports `deliverReport` for in-process callers that need `AbortSignal`, injected credentials, and a bounded timeout without touching CLI stdin/stdout.
+- **One sync step serves both runtime models.** `scripts/sync-shared.mjs` copies all four modules into every Bridge Integration's `scripts/` directory and the three in-process modules (`credentials.mjs`, `inbox-wait.mjs`, `hook-runtime.mjs`) into every In-Process Integration's `src/shared/` directory. Each `harnesses/<id>/` directory is installed standalone, so no Integration may import `../../shared/...` at run time.
+- **Discovery is package-shaped, not a hardcoded list.** An In-Process Integration is any `harnesses/<id>/` directory that has a `package.json` and a `src/` directory and no `scripts/report-hook.mjs` bridge entrypoint. A Bridge Integration is any directory that ships `scripts/report-hook.mjs`. Every remaining Integration is a Cloud MCP Integration. The sync step and the release packager use the same rules.
+- **Release packaging classifies and checks both tiers.** `scripts/package-release.mjs` reports each Integration as `bridge`, `cloud`, or `in-process`. Before staging it refuses to run while a Bridge Integration's `scripts/` copy or an In-Process Integration's `src/shared/` copy has drifted from `shared/`. Staging excludes `*.test.mjs`, preserves executable mode bits, and rejects bundle-escaping relative references for both tiers.
+- **Formal verification covers both tiers.** `node .agents/skills/verify-inbox-claim/scripts/check.mjs` runs 432 traces against every `harnesses/*/scripts/mcp-stdio.mjs` bridge, against `shared/inbox-wait.mjs`, and against every `harnesses/*/src/shared/inbox-wait.mjs` copy. In-process adapters drive `waitForInput` directly against the same loopback trace server, so a renewal that omits the original work-session ID fails in every runtime model.
+
+## Considered Options
+
+- **A bundler or TypeScript build (`tsup`, `esbuild`, `tsc`):** Adds generated artifacts, a build dependency, and a CI step that contradicts the repo's zero-dependency Node 22 runtime footprint.
+- **A separately published `@forge-orbit/shared` package:** Forces every Harness installation to resolve and install a runtime dependency, and breaks marketplaces that copy one Integration directory standalone.
+- **Let each In-Process Integration copy the wait logic:** Repeats the exact lease-fence code that the 432-trace checker protects and invites drift between Pi, OpenCode, and the six bridges.
+- **Keep `waitForInput` inside `mcp-stdio.mjs`:** Forces in-process packages to import a stdio entrypoint, which starts a readline loop against `process.stdin` and mixes CLI plumbing with native SDK code.
+
+## Consequences
+
+- ADR 0002 continues to govern the Bridge Integrations, but its three-module list is extended by this ADR: `inbox-wait.mjs` is now a fourth canonical bridge module and the single source of truth for the `/mcp` caller and the lease fence.
+- Pi and OpenCode inherit the ADR 0001 non-mixing Credential Source and the ADR 0003 monorepo split without a second implementation.
+- The release packager, manifest validation, and the inbox-claim checker all enforce both tiers, so adding an In-Process Integration requires no new packaging or verification branch.
+- Changes to `waitForInput`, claim inspection, renewal arguments, or the `/mcp` transport now require a `pnpm sync:shared` run, `pnpm test`, and both scratch-break proofs in the inbox-claim skill.

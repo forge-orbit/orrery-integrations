@@ -6,7 +6,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { SHARED_MODULES, bridgeIntegrations } from "./sync-shared.mjs";
+import {
+  IN_PROCESS_SHARED_MODULES,
+  SHARED_MODULES,
+  bridgeIntegrations,
+  inProcessIntegrations,
+} from "./sync-shared.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -665,6 +670,25 @@ test("every Bridge Integration bundles a byte-for-byte copy of the shared runtim
   }
 });
 
+test("every In-Process Integration bundles a byte-for-byte copy of the in-process core", async () => {
+  const ids = await inProcessIntegrations();
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    const canonical = readFileSync(resolve(ROOT, "shared", name));
+    for (const id of ids) {
+      const bundled = resolve(ROOT, "harnesses", id, "src", "shared", name);
+      assert.ok(
+        existsSync(bundled),
+        `harnesses/${id}/src/shared/${name} is missing; run \`node scripts/sync-shared.mjs\``,
+      );
+      assert.deepEqual(
+        readFileSync(bundled),
+        canonical,
+        `harnesses/${id}/src/shared/${name} drifted from shared/${name}; run \`node scripts/sync-shared.mjs\``,
+      );
+    }
+  }
+});
+
 test("the shared runtime stays zero-dependency and free of duplicated plumbing", async () => {
   for (const id of await bridgeIntegrations()) {
     const hook = readText(`harnesses/${id}/scripts/report-hook.mjs`);
@@ -674,18 +698,36 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
 
     const transport = readText(`harnesses/${id}/scripts/mcp-stdio.mjs`);
     assert.match(transport, /from "\.\/credentials\.mjs"/, `${id} mcp-stdio must use the shared credentials`);
+    assert.match(transport, /from "\.\/inbox-wait\.mjs"/, `${id} mcp-stdio must use the shared inbox wait`);
     assert.ok(!/ORRERY_API_KEY/.test(transport), `${id} mcp-stdio must not read credentials itself`);
   }
 
   const runtime = readText("shared/hook-runtime.mjs");
   assert.match(runtime, /from "\.\/credentials\.mjs"/);
   assert.match(runtime, /redirect: "error"/);
+  assert.match(runtime, /export async function deliverReport\(/);
+
+  const inboxWait = readText("shared/inbox-wait.mjs");
+  assert.match(inboxWait, /redirect: "error"/);
+  assert.match(
+    inboxWait,
+    /!Number\.isFinite\(leaseExpiresAt\) \|\| leaseExpiresAt - nowImpl\(\) < renewThresholdMs/,
+    "the shared inbox wait must keep the lease-expiry fence",
+  );
+  assert.match(inboxWait, /callTool\("renew_claim", \{ issueId, sessionId \}, signal\)/,
+    "renewal must send the original work-session ID");
+  assert.match(inboxWait, /export function createMcpClient\(/);
+  assert.match(inboxWait, /export async function waitForInput\(/);
 
   const transport = readText("shared/mcp-stdio.mjs");
-  assert.match(transport, /redirect: "error"/);
-  assert.match(transport, /!Number\.isFinite\(leaseExpiresAt\) \|\| leaseExpiresAt - Date\.now\(\) < 120_000/);
+  assert.match(transport, /from "\.\/inbox-wait\.mjs"/);
+  assert.match(transport, /from "\.\/credentials\.mjs"/);
+  assert.ok(!/function waitForInput/.test(transport),
+    "shared/mcp-stdio.mjs must import waitForInput instead of duplicating it");
+  assert.ok(!/function createMcpClient/.test(transport),
+    "shared/mcp-stdio.mjs must import createMcpClient instead of duplicating it");
 
-  for (const name of SHARED_MODULES) {
+  for (const name of [...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]) {
     const source = readText(`shared/${name}`);
     assert.ok(!/from "(?!node:|.\/)/.test(source), `shared/${name} must not import an external package`);
   }
@@ -696,6 +738,8 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
 test("the test script covers every test file in the repository", () => {
   const { scripts } = readJson("package.json");
   assert.ok(scripts.test.includes("harnesses/*/scripts/*.test.mjs"));
+  assert.ok(scripts.test.includes("harnesses/*/src/*.test.mjs"));
+  assert.ok(scripts.test.includes("harnesses/*/src/**/*.test.mjs"));
   assert.ok(scripts.test.includes("scripts/*.test.mjs"));
   assert.ok(scripts.test.includes("shared/*.test.mjs"));
   assert.equal(scripts["sync:shared"], "node scripts/sync-shared.mjs");

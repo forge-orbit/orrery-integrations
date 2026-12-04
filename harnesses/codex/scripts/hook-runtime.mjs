@@ -128,6 +128,59 @@ function timeoutMs(env, fallback) {
   return Number.isFinite(configured) && configured > 0 ? configured : fallback;
 }
 
+function mergeSignals(signal, timeoutMs) {
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? AbortSignal.timeout(timeoutMs)
+    : null;
+  if (signal && timeout) return AbortSignal.any([signal, timeout]);
+  return signal ?? timeout ?? undefined;
+}
+
+/**
+ * POST one report with an in-process caller's credentials and cancellation.
+ *
+ * Supports an explicit `credentials` object or `resolveCredentialsImpl`, an
+ * optional `AbortSignal`, a bounded timeout, and a custom `fetchImpl`. Redirects
+ * are refused so a key is never replayed to another origin. Returns true only
+ * on a 2xx and never throws, so an In-Process Integration can treat delivery as
+ * best-effort exactly like a lifecycle hook.
+ *
+ * @param {object} report
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeoutMs]
+ * @param {() => Promise<{ url: string | URL, key: string }>} [options.resolveCredentialsImpl]
+ * @param {{ url: string | URL, key: string }} [options.credentials]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {NodeJS.Platform} [options.platform]
+ * @returns {Promise<boolean>}
+ */
+export async function deliverReport(report, options = {}) {
+  try {
+    const env = options.env ?? process.env;
+    const platform = options.platform ?? process.platform;
+    const resolve = options.resolveCredentialsImpl ?? resolveCredentials;
+    const resolved = options.credentials ?? await resolve({ env, platform });
+    if (!resolved?.url || !resolved?.key) return false;
+    const timeout = options.timeoutMs ?? timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const response = await (options.fetchImpl ?? fetch)(withPath(resolved.url, HOOK_PATH), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${resolved.key}`,
+      },
+      body: JSON.stringify(report),
+      redirect: "error",
+      signal: mergeSignals(options.signal, timeout),
+    });
+    await response.text?.();
+    return response.ok === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * POST one report and drain the response. Redirects are refused so a key is
  * never replayed to another origin. Resolves true only on a 2xx; throws on
