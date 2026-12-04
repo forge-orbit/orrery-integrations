@@ -1,23 +1,34 @@
 # Orrery Integrations
 
-Installable plugins and adapters that connect AI coding harnesses to [Orrery](https://github.com/forge-orbit/orrery) — self-hosted project management for teams of humans and AI agents.
+Installable bundles that connect AI coding harnesses to [Orrery](https://github.com/forge-orbit/orrery) — self-hosted project management for teams of humans and AI agents.
 
-Every harness adapter translates its native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the harness to Orrery's static `/mcp` endpoint.
+Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy.
 
 ## Supported Harnesses
 
-| Harness | Status | Distribution | Directory |
-| --- | --- | --- | --- |
-| **Claude Code** | Ready | Claude Code plugin marketplace | [`harnesses/claude-code/`](harnesses/claude-code/) |
-| **Codex CLI** | Ready | Codex repo/local plugin marketplace | [`harnesses/codex/`](harnesses/codex/) |
-| **OpenCode** | Planned | npm (`@orrery/opencode-plugin`) | _coming soon_ |
-| **Hermes** | Planned | PyPI / `hermes plugins install` | _coming soon_ |
-| **Devin & cloud agents** | Supported via `/mcp` | Static MCP URL + `orrery_run_checkin` | _no local plugin needed_ |
+| Harness | Integration | Status | Distribution | Directory |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | Bridge Integration | Ready | Claude Code plugin marketplace | [`harnesses/claude-code/`](harnesses/claude-code/) |
+| **Codex CLI** | Bridge Integration | Ready | Codex repo/local plugin marketplace | [`harnesses/codex/`](harnesses/codex/) |
+| **Cursor (Grok Build)** | Bridge Integration | Ready | Cursor (Grok Build) marketplace | [`harnesses/cursor/`](harnesses/cursor/) |
+| **Devin CLI & Desktop (Windsurf)** | Bridge Integration | Ready | Devin Customize / repository install | [`harnesses/devin/`](harnesses/devin/) |
+| **Gemini CLI** | Bridge Integration | Ready | Gemini CLI extension (clone or release archive) | [`harnesses/gemini-cli/`](harnesses/gemini-cli/) |
+| **Google Antigravity** | Bridge Integration | Ready | Antigravity plugin | [`harnesses/antigravity/`](harnesses/antigravity/) |
+| **Devin Cloud** | Cloud MCP Integration | Ready | Devin Customize remote MCP + skill | [`harnesses/devin-cloud/`](harnesses/devin-cloud/) |
+| **Pi** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
+| **OpenCode** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
+| **Hermes** | In-Process Integration | Planned (Wave 3) | PyPI | _coming soon_ |
 
-## Prerequisites
+All six Bridge Integrations require Node.js 22+ on the machine running the Harness and have zero external npm dependencies. Devin Cloud is a remote `/mcp` connection and installs nothing locally.
+
+## Credentials & Prerequisites
 
 1. Create an agent identity in your Orrery instance and issue a workspace-scoped API key.
-2. Export the server URL and API key in the environment your harness inherits (never commit secrets):
+2. Provide a **Credential Source**. Every Integration resolves connection details from exactly one source: the process environment or a local Orrery config file. Values from the two are **never mixed**.
+
+### Environment-variable Credential Source
+
+Set the server URL and key in the environment the Harness inherits:
 
 ```sh
 export ORRERY_URL="https://orrery.example.com"
@@ -26,7 +37,35 @@ export ORRERY_API_KEY="orr_ak_..."
 # export ORRERY_API_KEY_FILE="$HOME/.config/orrery/agent.key"
 ```
 
+If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KEY_FILE`, or `ORRERY_AGENT_KEY_FILE` is non-empty, the Integration reads from the environment only and ignores `config.json`. A partial environment (for example, only `ORRERY_URL`) is an error, never a request to borrow the missing value from disk.
+
+### Local `config.json` Credential Source
+
+When no Orrery environment variable is set, the Integration reads a config file from the first existing location:
+
+1. `ORRERY_CONFIG_FILE` (explicit override)
+2. `$XDG_CONFIG_HOME/orrery/config.json` (when `XDG_CONFIG_HOME` is set)
+3. On Windows: `%APPDATA%\orrery\config.json`
+4. On POSIX: `~/.config/orrery/config.json`
+
+```json
+{
+  "version": 1,
+  "url": "https://orrery.example.com",
+  "apiKeyFile": "agent.key"
+}
+```
+
+- `version` must be `1`, and `url` must be an `http:` or `https:` base URL with no embedded user info, query, or hash. Reverse-proxy subpaths are preserved.
+- `apiKeyFile` is required. A relative path resolves against the config file's directory; a leading `~/` expands to your home directory.
+- Raw inline keys inside `config.json` are rejected. Keep the secret in a separate restricted file (`0600` where the platform supports it).
+- There is **no implicit `localhost` default**. Unconfigured lifecycle hooks are silent exit-`0` no-ops; an unconfigured MCP transport returns an actionable error.
+
+The `config.json` source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports. Gemini CLI's environment sanitizer is handled by the extension manifest, which explicitly forwards every credential variable.
+
 ## Quick Install
+
+Each Harness ships its own README with full setup, environment forwarding, and troubleshooting details.
 
 ### Claude Code
 
@@ -35,7 +74,7 @@ export ORRERY_API_KEY="orr_ak_..."
 /plugin install orrery@forge-orbit
 ```
 
-See [`harnesses/claude-code/README.md`](harnesses/claude-code/README.md) for details.
+See [`harnesses/claude-code/README.md`](harnesses/claude-code/README.md).
 
 ### Codex CLI
 
@@ -44,30 +83,118 @@ codex plugin marketplace add forge-orbit/orrery-integrations
 codex plugin add orrery@forge-orbit
 ```
 
-Open `/hooks` in Codex to review and trust the installed lifecycle hooks. Both plugins need Node.js 22+ on the machine running the harness.
+Open `/hooks` in Codex to review and trust the installed lifecycle hooks.
 
 > **Note:** OpenAI restricts plugins containing lifecycle hooks from the public cloud directory, so the Codex plugin is installed from this repository or a local clone.
 
-See [`harnesses/codex/README.md`](harnesses/codex/README.md) for details.
+See [`harnesses/codex/README.md`](harnesses/codex/README.md).
+
+### Cursor (Grok Build)
+
+Add `forge-orbit/orrery-integrations` from **Customize → Plugins** (or the [Grok Build Marketplace](https://cursor.com/marketplace)), then install `orrery@forge-orbit`. Review and trust the plugin's lifecycle hooks when prompted.
+
+See [`harnesses/cursor/README.md`](harnesses/cursor/README.md).
+
+### Devin CLI & Devin Desktop
+
+```sh
+devin plugins install forge-orbit/orrery-integrations#harnesses/devin
+# or link a local checkout:
+devin plugins install --local ./harnesses/devin
+```
+
+Allowlist Orrery's MCP tools (`mcp__orrery__*`) in your Devin `permissions` config, then run `/hooks` to review and trust the lifecycle hooks.
+
+See [`harnesses/devin/README.md`](harnesses/devin/README.md).
+
+### Gemini CLI
+
+```sh
+gemini extensions install ./harnesses/gemini-cli   # from a local clone
+gemini extensions config orrery
+```
+
+`gemini extensions install` does not accept a subdirectory of a Git URL. Use a clone, a release archive, or a mirror repository with `gemini-extension.json` at its root.
+
+See [`harnesses/gemini-cli/README.md`](harnesses/gemini-cli/README.md).
+
+### Google Antigravity
+
+```sh
+agy plugin validate --strict ./harnesses/antigravity
+agy plugin install ./harnesses/antigravity
+agy plugin list
+```
+
+Antigravity also installs directly from a repository root, so a standalone release bundle works without the rest of this monorepo.
+
+See [`harnesses/antigravity/README.md`](harnesses/antigravity/README.md).
+
+### Devin Cloud
+
+In [Devin Customize](https://app.devin.ai/customize) → **Plugins** → **Add plugin → From repository**, enter `forge-orbit/orrery-integrations` with subdirectory `harnesses/devin-cloud`. Then fill in the `ORRERY_URL` and `ORRERY_TOKEN` placeholders on the plugin's **Connect** sheet. Alternatively:
+
+```sh
+devin plugins install forge-orbit/orrery-integrations#harnesses/devin-cloud
+```
+
+Devin Cloud has no local hooks or stdio proxy; the bundled `orrery-workflow` skill teaches the session to use explicit run check-in tools.
+
+See [`harnesses/devin-cloud/README.md`](harnesses/devin-cloud/README.md).
 
 ## Inbox replies
 
-When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed plugin waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the harness can call again in the same turn. Keep the harness running while waiting. If you exit it, resume the conversation to continue.
+When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed Integration waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the Harness can call again in the same turn. Keep the Harness running while waiting; if you exit it, resume the conversation to continue.
 
 ## Privacy & Failure Behaviour
 
 - **Allowlisted metadata only:** Hooks report only lifecycle event names, session/subagent IDs, timestamps, and optional model/version strings. Private transcripts, prompts, tool inputs, and tool outputs are never read or transmitted.
-- **Non-blocking:** Hooks always exit `0`, write nothing to stdout, and swallow network or timeout errors so an unreachable Orrery instance never interrupts a coding session.
+- **Non-blocking:** Hooks abort quickly, swallow network and timeout errors, and always exit `0`, so an unreachable Orrery instance never interrupts a coding session or blocks tool execution.
+- **Explicit per-Harness stdout contracts:** Hook configuration declares one deterministic `--stdout=<mode>` so fail-closed Harnesses always receive valid JSON, even on empty or malformed stdin:
+  - `--stdout=none` — Claude Code, Codex CLI, and Devin print nothing.
+  - `--stdout=empty-json` — Gemini CLI, Cursor's non-permission events, and Antigravity's non-permission events print `{}`.
+  - `--stdout=permission-allow` — Cursor `preToolUse` / `subagentStart` print `{"permission":"allow"}`.
+  - `--stdout=decision-allow` — Antigravity `PreToolUse` prints `{"decision":"allow"}`.
+- **Redacted diagnostics:** When debug or trace logging is enabled, credential-shaped strings are redacted from stderr and trace output.
 
 ## Development
 
-Requires Node.js 22+ (zero external dependencies):
+Requires Node.js 22+ and zero external dependencies.
 
 ```sh
-pnpm test
+pnpm test        # or: npm test
 ```
 
-The two installed packages each carry a copy of the MCP transport. Keep the copies identical when editing it. The tests check the packaged entry points and reject drift.
+The Bridge Integrations share three canonical runtime modules in `shared/` (`credentials.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`). Each Integration carries a verbatim copy in its `scripts/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
+
+```sh
+pnpm sync:shared
+```
+
+`pnpm test` enforces byte-for-byte parity, so a stale copy fails CI.
+
+Build clean standalone release bundles and deterministic archives:
+
+```sh
+pnpm run package:release
+# or: node scripts/package-release.mjs --out /tmp/orrery-release
+```
+
+The packager refuses to run while any bundled shared runtime has drifted. It writes:
+
+- `dist/release/bundles/<id>/` — self-contained per-Integration directories, with tests and monorepo scaffolding excluded and executable mode bits preserved.
+- `dist/release/archives/orrery-<id>-v<version>.tar.gz` — deterministic POSIX USTAR archives whose root is the bundle contents, ready for Marketplace submission or root-manifest installers such as Gemini CLI and Antigravity.
+- `dist/release/SHA256SUMS` — SHA-256 digests for every archive.
+
+`dist/` is gitignored. The packager uses only `node:zlib` and `node:crypto`, so it does not shell out to `tar` or `zip`.
+
+Verify the inbox wait and claim-lease fence across every bundled bridge:
+
+```sh
+node .agents/skills/verify-inbox-claim/scripts/check.mjs
+```
+
+The checker requires 432 traces per Bridge Integration (all six). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
 Run the fresh-install smoke test before releasing. It needs Codex and Claude Code CLI sign-in, a disposable Orrery instance with a scoped agent key, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package into a temporary marketplace, drives real MCP and inbox calls, checks lifecycle reporting, and removes the temporary installs.
 

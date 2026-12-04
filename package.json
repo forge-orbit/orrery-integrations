@@ -15,6 +15,7 @@
   "scripts": {
     "test": "node --test harnesses/*/scripts/*.test.mjs scripts/*.test.mjs shared/*.test.mjs",
     "sync:shared": "node scripts/sync-shared.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "smoke:installed": "node scripts/smoke-installed.mjs"
   }
 }
