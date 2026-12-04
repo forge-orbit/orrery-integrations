@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "orrery",
+  "displayName": "Orrery",
+  "version": "0.1.2",
+  "description": "Connect Google Antigravity to Orrery: automatic run lifecycle reporting through hooks, plus Orrery's static /mcp project tools.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List my assigned Orrery issues and start work on the next one",
+    "Report this Antigravity session's run lifecycle to Orrery",
+    "Wait for my reply in the Orrery inbox before you continue"
+  ],
+  "author": {
+    "name": "Forge Orbit",
+    "url": "https://github.com/forge-orbit"
+  },
+  "homepage": "https://github.com/forge-orbit/orrery",
+  "repository": "https://github.com/forge-orbit/orrery-integrations",
+  "license": "MIT",
+  "keywords": ["orrery", "mcp", "project-management", "runs", "hooks"]
+}

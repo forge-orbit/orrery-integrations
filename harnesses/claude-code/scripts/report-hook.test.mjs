@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HARNESS, HOOK_SCHEMA, mapHookEvent } from "./report-hook.mjs";
+import { HARNESS, HOOK_SCHEMA, hookEndpoint, mapHookEvent, run } from "./report-hook.mjs";
 
 const hook = fileURLToPath(new URL("./report-hook.mjs", import.meta.url));
 const AT = "2026-11-20T12:00:00.000Z";
@@ -225,4 +225,63 @@ test("an unconfigured hook is a silent no-op with exit 0", async () => {
     ORRERY_API_KEY_FILE: "/nonexistent/key",
   };
   assert.equal(await call({ hook_event_name: "Stop", session_id: SESSION }, env), "");
+});
+
+test("hookEndpoint preserves reverse-proxy subpaths and rejects unsafe URLs", () => {
+  assert.equal(
+    hookEndpoint("https://orrery.example.com/subpath")?.href,
+    "https://orrery.example.com/subpath/api/runs/hook",
+  );
+  assert.equal(
+    hookEndpoint("https://orrery.example.com/subpath/")?.href,
+    "https://orrery.example.com/subpath/api/runs/hook",
+  );
+  assert.equal(hookEndpoint("https://user:pass@orrery.example.com"), null);
+  assert.equal(hookEndpoint("https://orrery.example.com?x=1"), null);
+  assert.equal(hookEndpoint("https://orrery.example.com#frag"), null);
+  assert.equal(hookEndpoint("file:///etc/passwd"), null);
+});
+
+test("run preserves ORRERY_URL subpaths and refuses redirects", async () => {
+  let seen = null;
+  await run(
+    { ORRERY_URL: "https://orrery.example.com/orrery", ORRERY_API_KEY: "test-key" },
+    async (url, init) => {
+      seen = { url: url.href, redirect: init.redirect };
+      return { status: 200 };
+    },
+    () => ({ hook_event_name: "SessionStart", session_id: SESSION }),
+  );
+  assert.deepEqual(seen, {
+    url: "https://orrery.example.com/orrery/api/runs/hook",
+    redirect: "error",
+  });
+});
+
+test("a 302 redirect from Orrery is refused without following and exits 0", async (t) => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/api/runs/hook") {
+      res.writeHead(302, { location: "/redirected" });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end();
+  });
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        server.closeAllConnections();
+        server.close(resolve);
+      }),
+  );
+  const url = await listen(server);
+  const out = await call(
+    { hook_event_name: "SessionStart", session_id: SESSION },
+    { ORRERY_URL: url, ORRERY_API_KEY: "test-key" },
+  );
+  assert.equal(out, "");
+  assert.deepEqual(seen, ["/api/runs/hook"]);
 });

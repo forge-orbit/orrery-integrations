@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "orrery": {
+      "url": "${ORRERY_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ORRERY_TOKEN}"
+      }
+    }
+  }
+}

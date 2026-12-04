@@ -1,0 +1,361 @@
+// Zero-dependency release packager for every Orrery Integration.
+//
+// Stages a clean, standalone `<out>/bundles/<id>/` directory per Integration,
+// then writes deterministic POSIX USTAR `.tar.gz` archives and a SHA256SUMS
+// manifest. Node 22+ built-ins only: `node:zlib` for gzip and `node:crypto` for
+// checksums, so it runs the same on Linux, macOS, and Windows without invoking
+// an external `tar` or `zip` binary.
+//
+// Before staging it refuses to run while any Bridge Integration's bundled copy
+// of `shared/{credentials,mcp-stdio,hook-runtime}.mjs` has drifted from the
+// canonical `shared/` modules (ADR 0002).
+//
+// Usage: `node scripts/package-release.mjs [--out <dir>]`
+import { createHash } from "node:crypto";
+import { copyFile, chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import { SHARED_MODULES, bridgeIntegrations } from "./sync-shared.mjs";
+
+export const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+export const DEFAULT_OUT_DIR = join(ROOT, "dist", "release");
+
+/** Files and directories that never belong in a standalone bundle. */
+const EXCLUDED_FILE_NAMES = new Set([".DS_Store"]);
+const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "dist", "node_modules", "coverage"]);
+/** References that only resolve inside the monorepo, never in a bundle. */
+const MONOREPO_REFERENCE_PATTERNS = [/\.\.\/shared(?:\/|\b)/, /\.\.\/\.\.\//];
+const MARKDOWN_LINK = /\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+["'][^)]*["'])?\s*\)/g;
+const MARKDOWN_REFERENCE = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
+const QUOTED_RELATIVE = /["'](\.{1,2}\/[^"'\n]*)["']/g;
+const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs"]);
+const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
+
+/** Every Integration directory under `harnesses/`, sorted by ID. */
+export async function discoverIntegrations({ root = ROOT } = {}) {
+  const entries = await readdir(join(root, "harnesses"), { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .filter((entry) => !EXCLUDED_DIRECTORY_NAMES.has(entry.name))
+    .map((entry) => entry.name)
+    .toSorted();
+}
+
+/** Every Bridge Integration: an Integration that ships a `scripts/report-hook.mjs`. */
+export async function discoverBridgeIntegrations({ root = ROOT } = {}) {
+  return bridgeIntegrations(join(root, "harnesses"));
+}
+
+/**
+ * Refuse to package while a Bridge Integration's bundled shared runtime has
+ * drifted from `shared/`. Returns the canonical bytes and the bridge IDs so
+ * callers can report what was checked.
+ */
+export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
+  const canonical = new Map();
+  for (const name of SHARED_MODULES) {
+    canonical.set(name, await readFile(join(root, "shared", name)));
+  }
+  const bridges = await discoverBridgeIntegrations({ root });
+  if (bridges.length === 0) {
+    throw new Error("No Bridge Integrations found under harnesses/*/scripts/.");
+  }
+  for (const id of bridges) {
+    for (const name of SHARED_MODULES) {
+      const bundledPath = join(root, "harnesses", id, "scripts", name);
+      let bundled;
+      try {
+        bundled = await readFile(bundledPath);
+      } catch {
+        throw new Error(
+          `Bundled shared runtime is missing: harnesses/${id}/scripts/${name}. `
+            + "Run `node scripts/sync-shared.mjs` before packaging.",
+        );
+      }
+      if (!bundled.equals(canonical.get(name))) {
+        throw new Error(
+          `Bundled shared runtime drifted: harnesses/${id}/scripts/${name} does not match shared/${name}. `
+            + "Run `node scripts/sync-shared.mjs` before packaging.",
+        );
+      }
+    }
+  }
+  return { bridges, modules: [...SHARED_MODULES] };
+}
+
+/** Recursively list a bundle's files, skipping tests and monorepo scaffolding. */
+async function listBundleFiles(directory, base = directory) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    if (EXCLUDED_DIRECTORY_NAMES.has(entry.name) && entry.isDirectory()) continue;
+    if (EXCLUDED_FILE_NAMES.has(entry.name)) continue;
+    const absolute = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...await listBundleFiles(absolute, base));
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (entry.name.endsWith(".test.mjs")) continue;
+    files.push({
+      absolute,
+      relativePath: relative(base, absolute).split(sep).join("/"),
+    });
+  }
+  return files.toSorted((left, right) => (left.relativePath < right.relativePath ? -1 : 1));
+}
+
+function looksLikeText(buffer) {
+  return !buffer.includes(0);
+}
+
+/** Collect relative path references that must stay inside the bundle. */
+function relativeReferences(text, relativePath) {
+  const references = [];
+  const extension = posix.extname(relativePath).toLowerCase();
+  if (MARKDOWN_EXTENSIONS.has(extension)) {
+    for (const match of text.matchAll(MARKDOWN_LINK)) references.push(match[1]);
+    for (const match of text.matchAll(MARKDOWN_REFERENCE)) references.push(match[1]);
+  }
+  if (CODE_EXTENSIONS.has(extension)) {
+    for (const match of text.matchAll(QUOTED_RELATIVE)) references.push(match[1]);
+  }
+  return references;
+}
+
+/** True when `reference` climbs above the bundle root from `relativePath`. */
+function escapesBundle(relativePath, reference) {
+  if (reference.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference)) return false;
+  const target = reference.replace(/^<|>$/g, "").split(/[?#]/, 1)[0];
+  if (target !== ".." && !target.startsWith("./") && !target.startsWith("../")) return false;
+  const directory = posix.dirname(relativePath.split(sep).join("/"));
+  const resolved = posix.normalize(posix.join(directory, target));
+  return resolved === ".." || resolved.startsWith("../");
+}
+
+function assertNoMonorepoReferences(text, relativePath, displayPath = relativePath) {
+  for (const pattern of MONOREPO_REFERENCE_PATTERNS) {
+    if (pattern.test(text)) {
+      throw new Error(
+        `Staged file ${displayPath} references the monorepo (${pattern}); `
+          + "a standalone bundle must not escape its own directory.",
+      );
+    }
+  }
+  for (const reference of relativeReferences(text, relativePath)) {
+    if (!escapesBundle(relativePath, reference)) continue;
+    throw new Error(
+      `Staged file ${displayPath} links outside its bundle (${reference}); `
+        + "a standalone bundle must not escape its own directory.",
+    );
+  }
+}
+
+/** Copy one Integration into `<out>/bundles/<id>/`, preserving mode bits. */
+async function stageBundle({ root, outDir, id }) {
+  const sourceDir = join(root, "harnesses", id);
+  const bundleDir = join(outDir, "bundles", id);
+  let count = 0;
+  for (const file of await listBundleFiles(sourceDir)) {
+    const destination = join(bundleDir, file.relativePath);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(file.absolute, destination);
+    const { mode } = await stat(file.absolute);
+    await chmod(destination, mode & 0o7777);
+    const contents = await readFile(destination);
+    if (looksLikeText(contents)) {
+      assertNoMonorepoReferences(
+        contents.toString("utf8"),
+        file.relativePath,
+        `harnesses/${id}/${file.relativePath}`,
+      );
+    }
+    count += 1;
+  }
+  return { id, directory: bundleDir, files: count };
+}
+
+function splitUstarPath(name) {
+  if (Buffer.byteLength(name) <= 100) return { prefix: "", name };
+  const segments = name.split("/");
+  let prefix = "";
+  let index = 0;
+  while (index < segments.length - 1) {
+    const candidate = segments.slice(0, index + 1).join("/");
+    if (Buffer.byteLength(candidate) > 155) break;
+    prefix = candidate;
+    index += 1;
+  }
+  const baseName = segments.slice(index).join("/");
+  if (!prefix || Buffer.byteLength(baseName) > 100) {
+    throw new Error(`Path is too long for a POSIX USTAR archive: ${name}`);
+  }
+  return { prefix, name: baseName };
+}
+
+function writeOctal(header, offset, width, value) {
+  const octal = value.toString(8);
+  if (octal.length > width - 1) throw new Error(`Value ${value} does not fit in a ${width}-byte field`);
+  header.write(`${octal.padStart(width - 1, "0")}\0`, offset, width, "ascii");
+}
+
+/** One 512-byte POSIX USTAR header with a normalized mtime and no owner data. */
+function tarHeader({ name, mode, size, typeflag }) {
+  const header = Buffer.alloc(512);
+  const split = splitUstarPath(name);
+  header.write(split.name, 0, 100, "utf8");
+  header.write(split.prefix, 345, 155, "utf8");
+  writeOctal(header, 100, 8, mode & 0o7777);
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, size);
+  writeOctal(header, 136, 12, 0);
+  header.write("        ", 148, 8, "ascii");
+  header.write(typeflag, 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  writeOctal(header, 329, 8, 0);
+  writeOctal(header, 337, 8, 0);
+  let checksum = 0;
+  for (const byte of header) checksum += byte;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+/**
+ * Build a deterministic gzip-compressed USTAR archive from a directory.
+ * Entries are sorted, mtimes are zero, and mode bits are preserved.
+ */
+export async function createTarGz(directory) {
+  const chunks = [];
+  for (const file of await listBundleFiles(directory)) {
+    const contents = await readFile(file.absolute);
+    const { mode } = await stat(file.absolute);
+    chunks.push(tarHeader({
+      name: file.relativePath,
+      mode,
+      size: contents.length,
+      typeflag: "0",
+    }));
+    chunks.push(contents);
+    const padding = (512 - (contents.length % 512)) % 512;
+    if (padding > 0) chunks.push(Buffer.alloc(padding));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks), { level: 9 });
+}
+
+async function readVersion(root) {
+  const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  if (typeof manifest.version !== "string" || manifest.version.trim() === "") {
+    throw new Error("package.json must declare a version before packaging a release.");
+  }
+  return manifest.version;
+}
+
+/**
+ * Stage every Integration and write release archives plus checksums.
+ *
+ * @param {{ outDir?: string, root?: string }} [options]
+ * @returns {Promise<{
+ *   outDir: string,
+ *   root: string,
+ *   version: string,
+ *   integrations: string[],
+ *   bridges: string[],
+ *   bundles: Array<{ id: string, directory: string, files: number }>,
+ *   archives: Array<{ id: string, path: string, sha256: string, bytes: number }>,
+ *   checksumFile: string,
+ * }>}
+ */
+export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } = {}) {
+  const rootDir = resolve(root);
+  const targetDir = resolve(outDir);
+  if (targetDir === rootDir || rootDir.startsWith(`${targetDir}${sep}`)) {
+    throw new Error(`Refusing to package into ${targetDir}: it contains the repository itself.`);
+  }
+
+  const version = await readVersion(rootDir);
+  // Fail fast before creating or clearing the output directory.
+  const { bridges } = await assertSharedRuntimeParity({ root: rootDir });
+  const integrations = await discoverIntegrations({ root: rootDir });
+
+  await rm(targetDir, { recursive: true, force: true });
+  await mkdir(join(targetDir, "bundles"), { recursive: true });
+  await mkdir(join(targetDir, "archives"), { recursive: true });
+
+  const bundles = [];
+  const archives = [];
+  const checksumLines = [];
+  for (const id of integrations) {
+    bundles.push(await stageBundle({ root: rootDir, outDir: targetDir, id }));
+
+    const archiveName = `orrery-${id}-v${version}.tar.gz`;
+    const archiveRelativePath = `archives/${archiveName}`;
+    const archivePath = join(targetDir, archiveRelativePath);
+    const archive = await createTarGz(join(targetDir, "bundles", id));
+    await writeFile(archivePath, archive);
+    const sha256 = createHash("sha256").update(archive).digest("hex");
+    archives.push({ id, path: archivePath, sha256, bytes: archive.length });
+    checksumLines.push(`${sha256}  ${archiveRelativePath}`);
+  }
+
+  const checksumFile = join(targetDir, "SHA256SUMS");
+  await writeFile(checksumFile, `${checksumLines.join("\n")}\n`);
+
+  return {
+    outDir: targetDir,
+    root: rootDir,
+    version,
+    integrations,
+    bridges,
+    bundles,
+    archives,
+    checksumFile,
+  };
+}
+
+function usage() {
+  return "Usage: node scripts/package-release.mjs [--out <dir>]\n"
+    + `Default output: ${DEFAULT_OUT_DIR}`;
+}
+
+async function main(argv) {
+  let outDir = DEFAULT_OUT_DIR;
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--out") {
+      const value = argv[index + 1];
+      if (!value) throw new Error("--out requires a directory.");
+      outDir = resolve(value);
+      index += 1;
+    } else if (argument.startsWith("--out=")) {
+      outDir = resolve(argument.slice("--out=".length));
+    } else if (argument === "--help" || argument === "-h") {
+      console.log(usage());
+      return;
+    } else {
+      throw new Error(`Unknown argument: ${argument}\n${usage()}`);
+    }
+  }
+
+  const release = await packageRelease({ outDir });
+  console.log(
+    `Packaged ${release.integrations.length} Integrations v${release.version} `
+      + `(${release.bridges.length} Bridge Integrations) into ${release.outDir}`,
+  );
+  for (const archive of release.archives) {
+    console.log(`  ${relative(release.outDir, archive.path).split(sep).join("/")}  ${archive.sha256}`);
+  }
+  console.log(`Checksums: ${release.checksumFile}`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`package-release: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

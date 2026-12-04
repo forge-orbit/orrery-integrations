@@ -1,0 +1,16 @@
+{
+  "name": "orrery",
+  "version": "0.1.2",
+  "description": "Connect Cursor (Grok Build) to Orrery: automatic run lifecycle reporting via hooks and static /mcp project tools.",
+  "author": {
+    "name": "Forge Orbit",
+    "url": "https://github.com/forge-orbit"
+  },
+  "homepage": "https://github.com/forge-orbit/orrery",
+  "repository": "https://github.com/forge-orbit/orrery-integrations",
+  "license": "MIT",
+  "keywords": ["orrery", "mcp", "project-management", "runs", "hooks", "cursor"],
+  "logo": "assets/logo.svg",
+  "mcpServers": "./mcp.json",
+  "hooks": "./hooks/hooks.json"
+}

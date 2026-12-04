@@ -1,0 +1,46 @@
+{
+  "name": "orrery",
+  "version": "0.1.2",
+  "description": "Connect Gemini CLI to Orrery: automatic run lifecycle reporting via hooks and static /mcp project tools.",
+  "mcpServers": {
+    "orrery": {
+      "command": "node",
+      "args": ["${extensionPath}/scripts/mcp-stdio.mjs"],
+      "cwd": "${extensionPath}",
+      "timeout": 600000,
+      "env": {
+        "ORRERY_URL": "$ORRERY_URL",
+        "ORRERY_API_KEY": "$ORRERY_API_KEY",
+        "ORRERY_API_KEY_FILE": "$ORRERY_API_KEY_FILE",
+        "ORRERY_AGENT_KEY": "$ORRERY_AGENT_KEY",
+        "ORRERY_AGENT_KEY_FILE": "$ORRERY_AGENT_KEY_FILE",
+        "ORRERY_CONFIG_FILE": "$ORRERY_CONFIG_FILE",
+        "XDG_CONFIG_HOME": "$XDG_CONFIG_HOME",
+        "APPDATA": "$APPDATA"
+      }
+    }
+  },
+  "settings": [
+    {
+      "name": "Orrery server URL",
+      "description": "Base URL of your Orrery server, for example https://orrery.example.com. There is no implicit default.",
+      "envVar": "ORRERY_URL"
+    },
+    {
+      "name": "Orrery API key",
+      "description": "Agent API key secret issued by your Orrery instance.",
+      "envVar": "ORRERY_API_KEY",
+      "sensitive": true
+    },
+    {
+      "name": "Orrery API key file",
+      "description": "Path to a local file containing the agent API key, used instead of ORRERY_API_KEY.",
+      "envVar": "ORRERY_API_KEY_FILE"
+    },
+    {
+      "name": "Orrery config file",
+      "description": "Path to a local Orrery config.json, used only when no ORRERY_* credential variable is set.",
+      "envVar": "ORRERY_CONFIG_FILE"
+    }
+  ]
+}

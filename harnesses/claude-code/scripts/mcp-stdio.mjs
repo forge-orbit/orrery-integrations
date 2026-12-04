@@ -1,6 +1,16 @@
-import { readFile } from "node:fs/promises";
+// Canonical stdio MCP proxy for every Orrery Bridge Integration.
+//
+// Forwards JSON-RPC over stdin/stdout to Orrery's `/mcp` endpoint, adds the
+// local `orrery_wait_for_input` inbox wait tool, and keeps the run's claim lease
+// renewed while that tool waits. Credential resolution comes from the synced
+// `./credentials.mjs` module, so the strict non-mixing Credential Source
+// contract applies here exactly as it does to lifecycle hooks.
+//
+// Zero dependencies on Node 22+. Synced verbatim into every Bridge
+// Integration's `scripts/` directory by `node scripts/sync-shared.mjs`.
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
+import { CredentialError, resolveCredentials, withPath } from "./credentials.mjs";
 
 const waitTool = {
   name: "orrery_wait_for_input",
@@ -22,30 +32,14 @@ const waitTool = {
 
 class BridgeError extends Error {}
 
-async function readKey() {
-  const secret = process.env.ORRERY_API_KEY?.trim() || process.env.ORRERY_AGENT_KEY?.trim();
-  if (secret) return secret;
-  const file = process.env.ORRERY_API_KEY_FILE?.trim() || process.env.ORRERY_AGENT_KEY_FILE?.trim();
-  if (file) {
-    try {
-      const token = (await readFile(file, "utf8")).trim();
-      if (token) return token;
-    } catch {
-      throw new BridgeError("Could not read the configured Orrery agent key file.");
-    }
+/** Resolve the single Credential Source, surfacing an actionable error when unset. */
+async function credentials() {
+  try {
+    return await resolveCredentials();
+  } catch (error) {
+    if (error instanceof CredentialError) throw new BridgeError(error.message);
+    throw new BridgeError("Could not resolve Orrery credentials.");
   }
-  throw new BridgeError("Set ORRERY_API_KEY or ORRERY_API_KEY_FILE for the Orrery plugin.");
-}
-
-function mcpUrl() {
-  const base = process.env.ORRERY_URL?.trim() || "http://localhost:8080";
-  const url = URL.canParse(base) ? new URL(base) : null;
-  if (!url || !["http:", "https:"].includes(url.protocol) ||
-      url.username || url.password || url.search || url.hash) {
-    throw new BridgeError("ORRERY_URL must be an HTTP or HTTPS base URL.");
-  }
-  url.pathname = url.pathname.replace(/\/+$/, "") + "/mcp";
-  return url;
 }
 
 function parseResponse(body, contentType, id) {
@@ -71,13 +65,14 @@ function parseResponse(body, contentType, id) {
 
 let protocolVersion;
 async function forward(request, signal) {
+  const { url, key } = await credentials();
   const headers = {
-    Authorization: `Bearer ${await readKey()}`,
+    Authorization: `Bearer ${key}`,
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
   if (protocolVersion) headers["MCP-Protocol-Version"] = protocolVersion;
-  const response = await fetch(mcpUrl(), {
+  const response = await fetch(withPath(url, "/mcp"), {
     method: "POST",
     headers,
     body: JSON.stringify(request),
@@ -142,7 +137,9 @@ async function waitForInput(args, signal) {
   }
   if (resume.session.stopRequested) return toolResult({ question, stopRequested: true });
 
-  if (Date.parse(resume.session.leaseExpiresAt) - Date.now() < 120_000) {
+  const leaseExpiresAt = Date.parse(resume.session.leaseExpiresAt);
+  if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt - Date.now() < 120_000) {
+    // The original work-session ID fences a delayed renewal against a replacement claim.
     const { session } = await call("renew_claim", { issueId, sessionId }, signal);
     if (session.stopRequested) return toolResult({ question, stopRequested: true });
   }
