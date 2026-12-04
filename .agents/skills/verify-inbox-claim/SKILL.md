@@ -1,6 +1,6 @@
 ---
 name: verify-inbox-claim
-description: Check the Orrery Integrations inbox wait lease fence. Use when changing orrery_wait_for_input, claim inspection, or renewal arguments in either MCP bridge.
+description: Check the Orrery Integrations inbox wait lease fence. Use when changing orrery_wait_for_input, claim inspection, or renewal arguments in any MCP bridge.
 ---
 
 # Verify the inbox claim fence
@@ -38,4 +38,4 @@ Copy the whole `scripts/` directory, not just `mcp-stdio.mjs`: the bridge import
 
 ## Coverage record
 
-Synced to integrations commit `36c57502fa0e55f30a721ffeb0bbc66c976c4929`. Covered code is `waitForInput` and `call` in `shared/mcp-stdio.mjs`, which `node scripts/sync-shared.mjs` copies verbatim into both `harnesses/*/scripts/mcp-stdio.mjs` copies. Edit `shared/`, never a bundled copy. Inspect changes to these functions and to the server's `renew_claim` contract before trusting a pass. When semantics change, update the trace fixture, rerun the check and the scratch break, and then update the sync commit. Use `/maintain-formal-verification-skill` to reconcile later changes.
+Synced to integrations commit `22ccd3f`. Covered code is `waitForInput` and `call` in `shared/mcp-stdio.mjs`, which `node scripts/sync-shared.mjs` copies verbatim into every `harnesses/*/scripts/mcp-stdio.mjs` copy (currently six Bridge Integrations: `antigravity`, `claude-code`, `codex`, `cursor`, `devin`, and `gemini-cli`; `devin-cloud` is a remote Cloud MCP Integration with no local stdio bridge). Edit `shared/`, never a bundled copy. Inspect changes to these functions and to the server's `renew_claim` contract before trusting a pass. When semantics change, update the trace fixture, rerun the check and the scratch break, and then update the sync commit. Use `/maintain-formal-verification-skill` to reconcile later changes.
