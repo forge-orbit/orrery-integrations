@@ -114,9 +114,106 @@ test("both installable packages carry the same MCP transport", () => {
   );
 });
 
+test("Gemini CLI extension manifest is valid and forwards every credential past the sanitizer", () => {
+  const source = "harnesses/gemini-cli";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/gemini-extension.json`);
+
+  assert.equal(manifest.name, "orrery");
+  assert.equal(manifest.version, version, "the extension version must match the repository version");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim() !== "", "the extension needs a description");
+
+  // Gemini CLI hands an extension only the safe variables plus the `envVar`s
+  // declared here, so an undeclared credential variable never reaches a hook.
+  const settings = new Map(manifest.settings.map((setting) => [setting.envVar, setting]));
+  for (const envVar of ["ORRERY_URL", "ORRERY_API_KEY", "ORRERY_API_KEY_FILE", "ORRERY_CONFIG_FILE"]) {
+    const setting = settings.get(envVar);
+    assert.ok(setting, `settings must declare ${envVar} so Gemini CLI allowlists it`);
+    assert.equal(typeof setting.name, "string");
+    assert.ok(setting.name.trim() !== "", `${envVar} needs a display name`);
+    assert.equal(typeof setting.description, "string");
+    assert.ok(setting.description.trim() !== "", `${envVar} needs a description`);
+  }
+  assert.equal(settings.get("ORRERY_API_KEY").sensitive, true,
+    "the API key must be stored in the OS keychain, not in a plain .env");
+
+  // Gemini CLI redacts `*KEY*`/`*TOKEN*`-shaped variables from an MCP server's
+  // inherited environment unless the server's `env` block forwards them.
+  const server = manifest.mcpServers?.orrery;
+  assert.ok(server, "expected mcpServers.orrery");
+  assert.equal(server.command, "node");
+  assert.deepEqual(server.args, ["${extensionPath}/scripts/mcp-stdio.mjs"]);
+  assert.equal(server.cwd, "${extensionPath}");
+  assert.equal(server.timeout, 600_000, "the inbox wait needs Gemini CLI's 10-minute budget");
+  assert.equal(server.trust, undefined, "extension manifests disallow `trust`");
+  for (const name of [
+    "ORRERY_URL",
+    "ORRERY_API_KEY",
+    "ORRERY_API_KEY_FILE",
+    "ORRERY_AGENT_KEY",
+    "ORRERY_AGENT_KEY_FILE",
+    "ORRERY_CONFIG_FILE",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+  ]) {
+    assert.equal(server.env?.[name], `$${name}`, `${name} must be forwarded with $VARIABLE syntax`);
+  }
+
+  assertHookCommands(source, "${extensionPath}");
+});
+
+test("Gemini CLI hooks config uses millisecond timeouts and never hooks the streaming AfterModel event", () => {
+  const source = "harnesses/gemini-cli";
+  const hooks = readJson(`${source}/hooks/hooks.json`);
+
+  assert.deepEqual(Object.keys(hooks.hooks).toSorted(), [
+    "AfterAgent",
+    "AfterTool",
+    "BeforeAgent",
+    "BeforeModel",
+    "BeforeTool",
+    "PreCompress",
+    "SessionEnd",
+    "SessionStart",
+  ]);
+  assert.ok(!Object.hasOwn(hooks.hooks, "AfterModel"),
+    "AfterModel fires once per streaming chunk and must never be hooked");
+
+  for (const [eventName, groups] of Object.entries(hooks.hooks)) {
+    for (const group of groups) {
+      for (const hook of group.hooks) {
+        assert.equal(hook.type, "command", `${eventName} hook must be a command`);
+        // Gemini CLI hook timeouts are milliseconds (default 60000), so a
+        // seconds-shaped value would be an order of magnitude too short.
+        assert.equal(typeof hook.timeout, "number", `${eventName} must declare a timeout`);
+        assert.ok(Number.isInteger(hook.timeout) && hook.timeout >= 1000 && hook.timeout <= 60_000,
+          `${eventName} timeout must be milliseconds, got ${hook.timeout}`);
+        assert.match(hook.command, /--stdout=empty-json\b/,
+          `${eventName} must declare the empty-JSON stdout contract`);
+        assert.ok(hook.command.includes("${extensionPath}/scripts/report-hook.mjs"),
+          `${eventName} must resolve the hook script through \${extensionPath}`);
+      }
+    }
+  }
+});
+
+test("Gemini CLI ships a square 1:1 logo and a README", () => {
+  const logo = readText("harnesses/gemini-cli/assets/logo.svg");
+  assert.match(logo, /<svg\b/);
+  assert.match(logo, /viewBox="0 0 128 128"/, "the logo must be a 1:1 square");
+  assert.ok(!/<image\b/.test(logo), "the logo must stay crisp vector art");
+
+  const readme = readText("harnesses/gemini-cli/README.md");
+  assert.match(readme, /gemini extensions install \.\/harnesses\/gemini-cli/);
+  assert.match(readme, /gemini extensions config orrery/);
+  assert.match(readme, /sanitiz/i);
+  assert.match(readme, /config\.json/);
+});
+
 test("every Bridge Integration bundles a byte-for-byte copy of the shared runtime", async () => {
   const ids = await bridgeIntegrations();
-  for (const required of ["claude-code", "codex"]) {
+  for (const required of ["claude-code", "codex", "gemini-cli"]) {
     assert.ok(ids.includes(required), `${required} must be a Bridge Integration`);
   }
   for (const name of SHARED_MODULES) {

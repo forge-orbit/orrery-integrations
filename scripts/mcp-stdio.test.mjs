@@ -9,23 +9,37 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const credential = "integration-test-agent-key";
 const diskCredential = "integration-test-disk-key";
-const BRIDGE_INTEGRATIONS = ["claude-code", "codex"];
+const BRIDGE_INTEGRATIONS = ["claude-code", "codex", "gemini-cli"];
 /** Variables a harness always passes through, independent of `env_vars`. */
 const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
+/** Where a harness that has no `.mcp.json` declares its Orrery MCP server. */
+const MCP_CONFIG_FILES = { "gemini-cli": "gemini-extension.json" };
+/**
+ * Names Gemini CLI redacts from an MCP server's inherited environment. A
+ * variable matching one of these survives only when the server's `env` block
+ * forwards it explicitly.
+ */
+const SECRET_SHAPED = /TOKEN|SECRET|PASSWORD|KEY|AUTH|CREDENTIAL/;
 
 function harnessRoot(harness) {
   return fileURLToPath(new URL(`../harnesses/${harness}/`, import.meta.url));
 }
 
 function expandPathVariables(value, root) {
-  return value.replace(/\$\{[A-Z_]*PLUGIN_ROOT\}/g, root);
+  return value.replace(/\$\{(?:[A-Z_]*PLUGIN_ROOT|extensionPath)\}/g, root);
+}
+
+/** The `mcpServers.orrery` entry from the harness's own MCP configuration file. */
+async function mcpServerConfig(harness) {
+  const file = MCP_CONFIG_FILES[harness] ?? ".mcp.json";
+  return JSON.parse(await readFile(join(harnessRoot(harness), file), "utf8")).mcpServers.orrery;
 }
 
 /** A loopback Orrery `/mcp` stand-in that records every request it receives. */
@@ -71,16 +85,27 @@ async function startOrrery(t, handler) {
  * incomplete allowlist.
  */
 function childEnv(config, env) {
-  if (!Array.isArray(config.env_vars)) return { PATH: process.env.PATH, ...env };
-  // Only the safe baseline is inherited from this process; every other variable
-  // must be supplied by the test, so a developer's own ORRERY_* exports and a
-  // real ~/.config/orrery/config.json can never satisfy a test by accident.
+  if (Array.isArray(config.env_vars)) return allowlistedEnv(config, env);
+  if (config.env !== null && typeof config.env === "object") return sanitizedEnv(config, env);
+  return { PATH: process.env.PATH, ...env };
+}
+
+/** Only the safe baseline is inherited from this process; every other variable
+ * must be supplied by the test, so a developer's own ORRERY_* exports and a
+ * real ~/.config/orrery/config.json can never satisfy a test by accident. */
+function withSafeBaseline(env) {
   const resolved = { ...env };
   for (const name of SAFE_BASELINE_ENV_VARS) {
     if (resolved[name] === undefined && process.env[name] !== undefined) {
       resolved[name] = process.env[name];
     }
   }
+  return resolved;
+}
+
+/** Codex-style `env_vars` allowlist: unlisted variables never reach the bridge. */
+function allowlistedEnv(config, env) {
+  const resolved = withSafeBaseline(env);
   const allowed = new Set([...SAFE_BASELINE_ENV_VARS, ...config.env_vars]);
   const filtered = {};
   for (const name of allowed) {
@@ -89,14 +114,35 @@ function childEnv(config, env) {
   return filtered;
 }
 
+/**
+ * Gemini CLI-style sanitization: secret-shaped variables are redacted from the
+ * inherited environment, and only the server's explicit `env` forwards survive.
+ * A manifest that forgets a forward therefore fails here.
+ */
+function sanitizedEnv(config, env) {
+  const resolved = withSafeBaseline(env);
+  const filtered = {};
+  for (const [name, value] of Object.entries(resolved)) {
+    if (!SECRET_SHAPED.test(name)) filtered[name] = value;
+  }
+  for (const [name, reference] of Object.entries(config.env)) {
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(reference);
+    assert.ok(match !== null, `${name} must forward a $VARIABLE reference, never a literal value`);
+    const value = resolved[match[1]];
+    if (value !== undefined) filtered[name] = value;
+  }
+  return filtered;
+}
+
 /** Spawn the packaged MCP command exactly as the harness manifest declares it. */
 async function spawnBridge(t, harness, env) {
   const root = harnessRoot(harness);
-  const config = JSON.parse(await readFile(join(root, ".mcp.json"), "utf8")).mcpServers.orrery;
-  const args = config.args.map((arg) => expandPathVariables(arg, root.replace(/\/$/, "")));
+  const base = root.replace(/\/$/, "");
+  const config = await mcpServerConfig(harness);
+  const args = config.args.map((arg) => expandPathVariables(arg, base));
   const childEnvVars = childEnv(config, env);
   const child = spawn(config.command, args, {
-    cwd: join(root, config.cwd ?? "."),
+    cwd: resolve(root, expandPathVariables(config.cwd ?? ".", base)),
     env: childEnvVars,
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -446,6 +492,67 @@ test("the Codex manifest allowlist is enforced, so unlisted variables never reac
     assert.equal(env.ORRERY_API_KEY, credential);
     assert.equal(env.ORRERY_NOT_ON_THE_ALLOWLIST, undefined);
     assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+  });
+
+test("the Gemini CLI sanitizer is enforced, so only explicitly forwarded variables reach the bridge",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl } = await startOrrery(t, noopHandler);
+    const dir = await mkdtemp(join(tmpdir(), "orrery-mcp-gemini-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "agent.key");
+    await writeFile(keyFile, `${credential}\n`, { mode: 0o600 });
+
+    const forwarded = {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY: credential,
+      ORRERY_API_KEY_FILE: keyFile,
+      ORRERY_AGENT_KEY: credential,
+      ORRERY_AGENT_KEY_FILE: keyFile,
+      ORRERY_CONFIG_FILE: join(dir, "config.json"),
+      XDG_CONFIG_HOME: join(dir, "xdg"),
+      APPDATA: join(dir, "appdata"),
+    };
+    const { call, env } = await spawnBridge(t, "gemini-cli", {
+      ...forwarded,
+      // Secret-shaped names the manifest does not forward must be redacted.
+      ORRERY_UNFORWARDED_SECRET: "sneaky",
+      GITHUB_TOKEN: "sneaky",
+    });
+
+    for (const [name, value] of Object.entries(forwarded)) {
+      assert.equal(env[name], value, `${name} must survive Gemini CLI's sanitizer`);
+    }
+    assert.equal(env.ORRERY_UNFORWARDED_SECRET, undefined);
+    assert.equal(env.GITHUB_TOKEN, undefined);
+    assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+  });
+
+test("the Gemini CLI manifest forwards a key file past the sanitizer for the env Credential Source",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, requests } = await startOrrery(t, noopHandler);
+    const dir = await mkdtemp(join(tmpdir(), "orrery-mcp-gemini-keyfile-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const keyFile = join(dir, "agent.key");
+    await writeFile(keyFile, `${credential}\n`, { mode: 0o600 });
+
+    // ORRERY_API_KEY_FILE is secret-shaped, so this only works because
+    // `mcpServers.orrery.env` forwards it explicitly.
+    const { call } = await spawnBridge(t, "gemini-cli", {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY_FILE: keyFile,
+    });
+    assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+    assert.equal(requests.at(0).headers.authorization, `Bearer ${credential}`);
+  });
+
+test("the Gemini CLI manifest forwards XDG_CONFIG_HOME past the extension environment",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, requests } = await startOrrery(t, noopHandler);
+    const { xdgConfigHome } = await xdgConfigFixture(t, baseUrl);
+
+    const { call } = await spawnBridge(t, "gemini-cli", { XDG_CONFIG_HOME: xdgConfigHome });
+    assert.equal((await call("initialize")).result.protocolVersion, "2025-06-18");
+    assert.equal(requests.at(0).headers.authorization, `Bearer ${diskCredential}`);
   });
 
 test("a fresh lease is left alone, so the wait tool does not renew unnecessarily",

@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -58,6 +59,22 @@ const INTEGRATIONS = [
       UserPromptSubmit: "run_heartbeat",
       SubagentStart: "child_started",
       SubagentStop: "child_ended",
+    },
+  },
+  {
+    id: "gemini-cli",
+    rootVariable: "${extensionPath}",
+    // Gemini CLI has no PreToolUse; BeforeTool is its tool-boundary event.
+    modesEvent: "BeforeTool",
+    events: {
+      SessionStart: "run_started",
+      SessionEnd: "run_ended",
+      BeforeAgent: "run_heartbeat",
+      BeforeTool: "run_heartbeat",
+      AfterTool: "run_heartbeat",
+      AfterAgent: "run_heartbeat",
+      PreCompress: "run_heartbeat",
+      BeforeModel: "run_heartbeat",
     },
   },
 ];
@@ -444,11 +461,12 @@ for (const integration of INTEGRATIONS) {
     { timeout: 20_000 }, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "orrery-hook-modes-"));
       t.after(() => rm(dir, { recursive: true, force: true }));
-      const [hook] = hooks.filter((entry) => entry.event === "PreToolUse");
+      const modesEvent = integration.modesEvent ?? "PreToolUse";
+      const [hook] = hooks.filter((entry) => entry.event === modesEvent);
       for (const mode of Object.keys(STDOUT_TEXT)) {
         const argv = hook.argv.filter((token) => !token.startsWith("--stdout="));
         argv.push(`--stdout=${mode}`);
-        for (const stdin of ["", "{not json", "[]", "null", hookPayload("PreToolUse")]) {
+        for (const stdin of ["", "{not json", "[]", "null", hookPayload(modesEvent)]) {
           // Unconfigured on purpose: the stdout contract must not depend on delivery.
           const result = await runHookCommand(t, argv, {
             stdin,
@@ -471,3 +489,154 @@ test("an unknown stdout mode falls back to writing nothing", { timeout: 10_000 }
   assert.equal(result.code, 0);
   assert.equal(result.stdout, "");
 });
+
+// --- Gemini CLI: extension environment sanitization and model attribution ---
+
+const GEMINI = INTEGRATIONS.find((integration) => integration.id === "gemini-cli");
+const geminiHooks = await declaredHooks(GEMINI);
+
+/** Variables Gemini CLI always hands an extension process. */
+const EXTENSION_SAFE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR"];
+
+/**
+ * The environment Gemini CLI hands an extension process: standard safe
+ * variables plus only the `envVar`s declared in the manifest's `settings`
+ * array. Anything else is stripped, so a manifest that forgets to declare a
+ * credential variable fails here.
+ */
+async function geminiExtensionEnv(env) {
+  const manifest = JSON.parse(
+    await readFile(join(harnessRoot("gemini-cli"), "gemini-extension.json"), "utf8"),
+  );
+  const resolved = { ...env };
+  for (const name of EXTENSION_SAFE_ENV_VARS) {
+    if (resolved[name] === undefined && process.env[name] !== undefined) {
+      resolved[name] = process.env[name];
+    }
+  }
+  const declared = new Set([
+    ...EXTENSION_SAFE_ENV_VARS,
+    ...manifest.settings.map((setting) => setting.envVar),
+  ]);
+  const filtered = {};
+  for (const name of declared) {
+    if (resolved[name] !== undefined) filtered[name] = resolved[name];
+  }
+  return filtered;
+}
+
+test("Gemini CLI hooks report every lifecycle event under an env-stripped extension environment",
+  { timeout: 30_000 }, async (t) => {
+    for (const hook of geminiHooks) {
+      const { baseUrl, received } = await startOrrery(t);
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload(hook.event),
+        env: await geminiExtensionEnv({
+          ORRERY_URL: baseUrl,
+          ORRERY_API_KEY: ENV_KEY,
+          ORRERY_CONFIG_FILE: "/nonexistent/orrery/config.json",
+          XDG_CONFIG_HOME: "/nonexistent/orrery/xdg",
+          ORRERY_HOOK_DEBUG: "1",
+        }),
+      });
+      assert.equal(result.code, 0, hook.event);
+      assert.equal(result.stdout, "{}\n", `${hook.event} stdout contract`);
+      assert.equal(result.stderr, "", `${hook.event} must stay silent once the debug flag is stripped`);
+      assert.equal(received.length, 1, `${hook.event} must report exactly once`);
+      assert.equal(received[0].headers.authorization, `Bearer ${ENV_KEY}`);
+      assert.equal(assertPrivacy(received[0].body).event, GEMINI.events[hook.event], hook.event);
+    }
+  });
+
+test("Gemini CLI strips variables the extension manifest does not declare",
+  { timeout: 10_000 }, async (t) => {
+    const { received } = await startOrrery(t);
+    const dir = await mkdtemp(join(tmpdir(), "orrery-hook-gemini-env-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const traceFile = join(dir, "trace.jsonl");
+    const [hook] = geminiHooks.filter((entry) => entry.event === "SessionStart");
+
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: hookPayload("SessionStart"),
+      env: await geminiExtensionEnv({
+        ORRERY_URL: "http://127.0.0.1:1",
+        ORRERY_API_KEY: ENV_KEY,
+        ORRERY_HOOK_TIMEOUT_MS: "250",
+        // Neither of these is declared in `settings`, so Gemini CLI strips them.
+        ORRERY_HOOK_DEBUG: "1",
+        ORRERY_HOOK_TRACE: traceFile,
+        GITHUB_TOKEN: "sneaky",
+      }),
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "{}\n");
+    assert.equal(result.stderr, "", "the undeclared debug flag must never reach the hook");
+    assert.equal(existsSync(traceFile), false, "the undeclared trace flag must never reach the hook");
+    assert.equal(received.length, 0);
+  });
+
+test("Gemini CLI BeforeModel reports llm_request.model and nothing else from the request",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl, received } = await startOrrery(t);
+    const [hook] = geminiHooks.filter((entry) => entry.event === "BeforeModel");
+
+    const result = await runHookCommand(t, hook.argv, {
+      stdin: JSON.stringify({
+        hook_event_name: "BeforeModel",
+        session_id: SESSION,
+        transcript_path: "/home/private/transcript.jsonl",
+        cwd: "/home/private/workspace",
+        llm_request: {
+          model: "gemini-3-pro-preview",
+          messages: [
+            { role: "user", content: "PRIVATE_PROMPT_MARKER" },
+            { role: "model", content: "PRIVATE_ANSWER_MARKER" },
+          ],
+          config: { temperature: 0.2 },
+        },
+      }),
+      env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "{}\n");
+    assert.equal(received.length, 1);
+    const sent = assertPrivacy(received[0].body);
+    assert.equal(sent.event, "run_heartbeat");
+    assert.equal(sent.model, "gemini-3-pro-preview");
+    assert.equal(sent.harnessVersion, null);
+    assert.deepEqual(sent.runKey, { harness: "gemini-cli", nativeSessionId: SESSION });
+  });
+
+test("Gemini CLI hooks other than BeforeModel never invent a model or a harness version",
+  { timeout: 30_000 }, async (t) => {
+    for (const hook of geminiHooks.filter((entry) => entry.event !== "BeforeModel")) {
+      const { baseUrl, received } = await startOrrery(t);
+      // hookPayload carries a top-level `model` and `harness_version` that Gemini
+      // CLI never sends and the mapper must therefore ignore.
+      const result = await runHookCommand(t, hook.argv, {
+        stdin: hookPayload(hook.event),
+        env: { ORRERY_URL: baseUrl, ORRERY_API_KEY: ENV_KEY },
+      });
+      assert.equal(result.code, 0, hook.event);
+      const sent = assertPrivacy(received[0].body);
+      assert.equal(sent.model, null, `${hook.event} must not report a model`);
+      assert.equal(sent.harnessVersion, null, `${hook.event} must not report a harness version`);
+    }
+  });
+
+test("Gemini CLI hooks print exactly {} on malformed stdin using the declared stdout mode",
+  { timeout: 30_000 }, async (t) => {
+    for (const hook of geminiHooks) {
+      assert.equal(declaredStdoutMode(hook.argv), "empty-json",
+        `${hook.event} must declare --stdout=empty-json`);
+      for (const stdin of ["", "   ", "{not json", "[]", "null"]) {
+        const result = await runHookCommand(t, hook.argv, {
+          stdin,
+          env: { ORRERY_URL: "http://127.0.0.1:1", ORRERY_API_KEY: ENV_KEY, ORRERY_HOOK_TIMEOUT_MS: "250" },
+        });
+        assert.equal(result.code, 0, `${hook.event} stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stdout, "{}\n", `${hook.event} stdin=${JSON.stringify(stdin)}`);
+        assert.equal(result.stderr, "", `${hook.event} stdin=${JSON.stringify(stdin)}`);
+      }
+    }
+  });
