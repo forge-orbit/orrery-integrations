@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const placements = ["before question read", "before claim inspection", "before renewal", "after renewal"];
@@ -170,8 +171,21 @@ async function check(adapter) {
   }
 }
 
+function discoverAdapters() {
+  const harnessesDir = resolve("harnesses");
+  const found = [];
+  for (const entry of readdirSync(harnessesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const rel = join("harnesses", entry.name, "scripts", "mcp-stdio.mjs");
+    if (existsSync(resolve(rel))) found.push(rel);
+  }
+  found.sort();
+  assert.ok(found.length >= 2, `Expected at least 2 bundled MCP bridges under harnesses/, found ${found.length}`);
+  return found;
+}
+
 const adapters = process.argv.slice(2);
 if (!adapters.length) {
-  adapters.push("harnesses/codex/scripts/mcp-stdio.mjs", "harnesses/claude-code/scripts/mcp-stdio.mjs");
+  adapters.push(...discoverAdapters());
 }
 for (const adapter of adapters) await check(adapter);

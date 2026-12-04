@@ -15,7 +15,7 @@ Run from the integrations repo root with Node 22 or later. The first verificatio
 node .agents/skills/verify-inbox-claim/scripts/check.mjs
 ```
 
-Require 432 traces per bundled bridge. The check must report both accepted renewals and refused stale renewals. A failure prints the first failing traces in request order.
+Require 432 traces per bundled bridge. With no arguments, the checker auto-discovers every `harnesses/*/scripts/mcp-stdio.mjs` bridge (sorted alphabetically). The check must report both accepted renewals and refused stale renewals. A failure prints the first failing traces in request order.
 
 ## Bound and mapping
 
