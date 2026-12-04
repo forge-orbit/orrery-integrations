@@ -22,26 +22,90 @@ function readText(relPath) {
   return readFileSync(full, "utf8");
 }
 
-function assertHookCommands(entrySource, rootVariable) {
-  const hooks = readJson(`${entrySource}/hooks/hooks.json`);
-  assert.ok(hooks.hooks && Object.keys(hooks.hooks).length > 0, "expected hooks entries");
-  for (const [eventName, groups] of Object.entries(hooks.hooks)) {
-    for (const group of groups) {
-      for (const hook of group.hooks) {
+const ALL_BRIDGE_INTEGRATIONS = [
+  "antigravity",
+  "claude-code",
+  "codex",
+  "cursor",
+  "devin",
+  "gemini-cli",
+];
+
+/**
+ * Collect every command declared in a Bridge Integration's real hooks config,
+ * enforcing that Harness's own schema.
+ *
+ * Cursor's Grok Build plugin schema is flat: `event: [{ command, matcher? }]`.
+ * Devin declares its event map at the top level of a plugin-root `hooks.json`
+ * (no `hooks` wrapper). Claude Code, Codex, and Gemini CLI nest commands in
+ * `hooks.<event>: [{ matcher?, hooks: [{ type: "command", command }] }]`.
+ */
+function declaredHookCommands(entrySource, { schema = "nested", hooksPath = "hooks/hooks.json" } = {}) {
+  const config = readJson(`${entrySource}/${hooksPath}`);
+  const eventMap = config.hooks ?? config;
+  assert.ok(eventMap && Object.keys(eventMap).length > 0, "expected hooks entries");
+  const commands = [];
+  for (const [eventName, entries] of Object.entries(eventMap)) {
+    assert.ok(Array.isArray(entries) && entries.length > 0, `${eventName} must be a non-empty array`);
+    for (const entry of entries) {
+      assert.ok(entry !== null && typeof entry === "object" && !Array.isArray(entry),
+        `${eventName} entries must be objects`);
+      if (schema === "flat") {
+        assert.ok(!Object.hasOwn(entry, "hooks"),
+          `${eventName} must not use the nested { hooks: [...] } wrapper Cursor does not read`);
+        assert.equal(typeof entry.command, "string", `${eventName} must declare a flat "command"`);
+        commands.push({ eventName, command: entry.command });
+        continue;
+      }
+      assert.ok(Array.isArray(entry.hooks) && entry.hooks.length > 0,
+        `${eventName} must nest commands in { hooks: [...] }`);
+      for (const hook of entry.hooks) {
         assert.equal(hook.type, "command", `${eventName} hook must be a command`);
-        assert.ok(
-          hook.command.includes(`${rootVariable}/scripts/report-hook.mjs`),
-          `${eventName} hook must reference ${rootVariable}/scripts/report-hook.mjs`,
-        );
-        assert.match(
-          hook.command,
-          /--stdout=(none|empty-json|permission-allow|decision-allow)\b/,
-          `${eventName} hook must declare an explicit stdout mode`,
-        );
+        commands.push({ eventName, command: hook.command });
       }
     }
   }
+  return commands;
+}
+
+function assertHookCommands(entrySource, rootVariable, options = {}) {
+  for (const { eventName, command } of declaredHookCommands(entrySource, options)) {
+    assert.ok(
+      command.includes(`${rootVariable}/scripts/report-hook.mjs`),
+      `${eventName} hook must reference ${rootVariable}/scripts/report-hook.mjs`,
+    );
+    assert.match(
+      command,
+      /--stdout=(none|empty-json|permission-allow|decision-allow)\b/,
+      `${eventName} hook must declare an explicit stdout mode`,
+    );
+  }
   assert.ok(existsSync(resolve(ROOT, entrySource, "scripts/report-hook.mjs")));
+}
+
+/** A bundled 1:1 marketplace icon: square 128x128 viewBox, no external references. */
+function assertLogo(entrySource, logoPath = "assets/logo.svg") {
+  const logo = readText(`${entrySource}/${logoPath}`);
+  assert.match(logo, /<svg\b/, "logo must be an SVG document");
+  assert.match(logo, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, "logo must declare the SVG namespace");
+  assert.match(logo, /viewBox="0 0 128 128"/, "logo must use a 1:1 128x128 viewBox");
+  const size = /viewBox="0 0 (\d+) (\d+)"/.exec(logo);
+  assert.equal(size[1], size[2], "logo viewBox must be square");
+  assert.ok(!/<image\b|\bhref=/.test(logo), "logo must not reference an external image");
+  return logo;
+}
+
+/** Parse the YAML frontmatter of a SKILL.md into flat `key: value` pairs. */
+function skillFrontmatter(relPath) {
+  const text = readText(relPath);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  assert.ok(match !== null, `${relPath} must start with YAML frontmatter`);
+  const fields = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const index = line.indexOf(":");
+    if (index > 0) fields[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+  }
+  return { fields, body: text.slice(match[0].length) };
 }
 
 test("Claude Code marketplace and plugin manifests are valid and consistent", () => {
@@ -106,19 +170,484 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
   }
 });
 
-test("both installable packages carry the same MCP transport", () => {
-  const script = "scripts/mcp-stdio.mjs";
+test("Cursor Bridge Integration manifests are valid and consistent", () => {
+  const marketplace = readJson(".cursor-plugin/marketplace.json");
+  assert.equal(marketplace.name, "forge-orbit");
+  assert.match(marketplace.name, /^[a-z0-9]+(-[a-z0-9]+)*$/, "a marketplace name must be kebab-case");
+  assert.equal(marketplace.owner?.name, "Forge Orbit");
+  assert.ok(marketplace.metadata?.description);
+  assert.ok(Array.isArray(marketplace.plugins) && marketplace.plugins.length >= 1);
+
+  const packageVersion = readJson("package.json").version;
+
+  for (const entry of marketplace.plugins) {
+    assert.equal(entry.name, "orrery");
+    assert.equal(typeof entry.source, "string");
+    assert.equal(entry.source, "harnesses/cursor");
+    const pluginDir = resolve(ROOT, entry.source);
+    assert.ok(existsSync(pluginDir), `plugin source missing: ${entry.source}`);
+
+    const manifest = readJson(`${entry.source}/.cursor-plugin/plugin.json`);
+    assert.equal(manifest.name, entry.name);
+    assert.equal(manifest.version, entry.version);
+    assert.equal(manifest.version, packageVersion, "the plugin version must match the repository version");
+    assert.ok(manifest.description);
+    assert.ok(manifest.author?.name);
+    assert.equal(manifest.license, "MIT");
+    assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.length > 0);
+
+    // Branding: a bundled 1:1 square SVG that renders on light and dark themes.
+    assert.equal(manifest.logo, "assets/logo.svg");
+    assert.ok(existsSync(resolve(pluginDir, manifest.logo)), `logo missing: ${manifest.logo}`);
+    const logo = readText(`${entry.source}/${manifest.logo}`);
+    assert.match(logo, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.match(logo, /viewBox="0 0 128 128"/, "the logo must be a 1:1 square");
+    assert.match(logo, /width="128"/);
+    assert.match(logo, /height="128"/);
+    assert.match(logo, /<\/svg>\s*$/);
+
+    const mcp = readJson(`${entry.source}/${manifest.mcpServers}`);
+    const server = mcp.mcpServers?.orrery;
+    assert.ok(server, "expected mcpServers.orrery");
+    assert.equal(server.type, "stdio");
+    assert.equal(server.command, "node");
+    assert.deepEqual(server.args, ["${CURSOR_PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
+
+    assertHookCommands(entry.source, "${CURSOR_PLUGIN_ROOT}", { schema: "flat" });
+
+    // Cursor uses camelCase Agents Window event names, and its permission hooks
+    // fail closed on invalid or empty stdout, so the allow mode is mandatory.
+    const hooksConfig = readJson(`${entry.source}/hooks/hooks.json`);
+    assert.deepEqual(Object.keys(hooksConfig), ["hooks"],
+      "Cursor's hook config declares only a hooks object");
+    const hooks = hooksConfig.hooks;
+    assert.deepEqual(Object.keys(hooks).toSorted(), [
+      "beforeSubmitPrompt",
+      "postToolUse",
+      "postToolUseFailure",
+      "preToolUse",
+      "sessionEnd",
+      "sessionStart",
+      "stop",
+      "subagentStart",
+      "subagentStop",
+    ]);
+    const permissionEvents = new Set(["preToolUse", "subagentStart"]);
+    for (const [event, entries] of Object.entries(hooks)) {
+      assert.match(event, /^[a-z][A-Za-z]*$/, `${event} must be a camelCase Cursor event name`);
+      const expected = permissionEvents.has(event) ? "permission-allow" : "empty-json";
+      for (const entry of entries) {
+        assert.equal(typeof entry.command, "string", `${event} must be a flat command entry`);
+        assert.ok(!Object.hasOwn(entry, "hooks"),
+          `${event} must not use the nested { hooks: [...] } wrapper Cursor does not read`);
+        assert.ok(!Object.hasOwn(entry, "type"),
+          `${event} must not declare Claude Code's "type" field`);
+        assert.ok(
+          entry.command.includes(`--stdout=${expected}`),
+          `${event} must pass --stdout=${expected}`,
+        );
+        assert.ok(
+          entry.command.includes("${CURSOR_PLUGIN_ROOT}/scripts/report-hook.mjs"),
+          `${event} must resolve the script through the plugin root so a workspace-root cwd still works`,
+        );
+      }
+    }
+
+    // The README is the Marketplace onboarding surface, so it must cover the
+    // Credential Source fallback and Cursor's surface limitations.
+    const readme = readText(`${entry.source}/README.md`);
+    assert.match(readme, /config\.json/, "the README must document the config.json Credential Source");
+    assert.match(readme, /Cloud Agents/, "the README must document the Cloud Agents limitation");
+    assert.match(readme, /Terminal UI/, "the README must document Terminal UI compatibility");
+  }
+});
+
+test("both Devin Integrations ship a non-empty README", () => {
+  for (const source of ["harnesses/devin", "harnesses/devin-cloud"]) {
+    const readme = readText(`${source}/README.md`);
+    assert.ok(readme.trim().length > 0, `${source}/README.md must not be empty`);
+  }
+});
+
+test("Devin Local manifest, MCP config, plugin-root hooks, and branding are valid", () => {
+  const { version } = readJson("package.json");
+  const source = "harnesses/devin";
+
+  const manifest = readJson(`${source}/.devin-plugin/plugin.json`);
+  assert.equal(manifest.name, "orrery");
+  assert.equal(manifest.version, version, "the plugin version must match the repository version");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.length > 0);
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.author?.name, "string");
+  assert.deepEqual(manifest.platforms, ["local"], "Devin Local targets the CLI and Desktop only");
+  assert.equal(manifest.logo, "assets/logo.svg");
+  assertLogo(source);
+
+  const mcp = readJson(`${source}/.mcp.json`);
+  const server = mcp.mcpServers?.orrery;
+  assert.ok(server, "expected mcpServers.orrery");
+  assert.equal(server.type, "stdio");
+  assert.equal(server.command, "node");
+  assert.deepEqual(server.args, ["${PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
+
+  // Devin reads a plugin's lifecycle hooks from `hooks.json` at the plugin root,
+  // and the event map is the whole file: no `hooks` wrapper key.
+  const hooks = readJson(`${source}/hooks.json`);
+  assert.equal(hooks.hooks, undefined, "a Devin plugin-root hooks.json has no wrapper key");
+  assert.deepEqual(Object.keys(hooks).toSorted(), [
+    "PostCompaction",
+    "PostToolUse",
+    "PreToolUse",
+    "SessionEnd",
+    "SessionStart",
+    "Stop",
+    "UserPromptSubmit",
+  ]);
+  assertHookCommands(source, "${PLUGIN_ROOT}", { hooksPath: "hooks.json" });
+  assert.ok(!existsSync(resolve(ROOT, source, "hooks/hooks.json")), "Devin hooks live at the plugin root");
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /devin plugins install forge-orbit\/orrery-integrations#harnesses\/devin/);
+  assert.match(readme, /mcp__orrery__\*/, "the README must document MCP tool approval allowlisting");
+  assert.match(readme, /config\.json/, "the README must document the config.json Credential Source");
+});
+
+test("Devin Cloud ships a secret-free remote MCP config and an Orrery workflow skill", () => {
+  const { version } = readJson("package.json");
+  const source = "harnesses/devin-cloud";
+
+  const manifest = readJson(`${source}/.devin-plugin/plugin.json`);
+  assert.equal(manifest.name, "orrery-cloud");
+  assert.equal(manifest.version, version, "the plugin version must match the repository version");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.length > 0);
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.author?.name, "string");
+  assert.deepEqual(manifest.platforms, ["cloud"]);
+  assert.equal(manifest.logo, "assets/logo.svg");
+  assertLogo(source);
   assert.deepEqual(
-    readFileSync(resolve(ROOT, "harnesses/codex", script)),
-    readFileSync(resolve(ROOT, "harnesses/claude-code", script)),
+    readFileSync(resolve(ROOT, source, "assets/logo.svg")),
+    readFileSync(resolve(ROOT, "harnesses/devin/assets/logo.svg")),
+    "both Devin Integrations bundle the same logo",
   );
+
+  // Remote Streamable HTTP only: no stdio proxy, no bundled scripts, no hooks.
+  const mcpText = readText(`${source}/.mcp.json`);
+  const server = readJson(`${source}/.mcp.json`).mcpServers?.orrery;
+  assert.ok(server, "expected mcpServers.orrery");
+  assert.equal(server.url, "${ORRERY_URL}/mcp");
+  assert.equal(server.headers?.Authorization, "Bearer ${ORRERY_TOKEN}");
+  assert.equal(server.transport, undefined, "omitting transport selects Streamable HTTP");
+  assert.equal(server.command, undefined, "Devin Cloud must not launch a stdio proxy");
+  assert.equal(server.args, undefined, "Devin Cloud must not launch a stdio proxy");
+  assert.ok(!existsSync(resolve(ROOT, source, "hooks.json")), "Devin Cloud ships no lifecycle hooks");
+  assert.ok(!existsSync(resolve(ROOT, source, "scripts")), "Devin Cloud ships no local scripts");
+
+  // Every credential is a Connect-sheet placeholder; nothing is hardcoded.
+  assert.ok(!/orr_ak_[A-Za-z0-9_-]*/.test(mcpText), "an Orrery API key is hardcoded");
+  for (const value of [server.url, ...Object.values(server.headers)]) {
+    const stripped = value.replace(/\$\{[A-Z_]+\}/g, "");
+    assert.ok(!/(?:Bearer\s+)?[A-Za-z0-9._~+/=-]{12,}/.test(stripped),
+      `MCP config value carries a literal secret: ${value}`);
+  }
+
+  const { fields, body } = skillFrontmatter(`${source}/skills/orrery-workflow/SKILL.md`);
+  assert.deepEqual(Object.keys(fields).toSorted(), ["description", "name"],
+    "the skill frontmatter must stay minimal");
+  assert.equal(fields.name, "orrery-workflow", "the skill name must match its directory");
+  assert.ok(fields.description.length > 0);
+  for (const tool of ["orrery_run_checkin", "claim_issue", "ask_for_input", "stop_session"]) {
+    assert.ok(body.includes(tool), `the skill must teach ${tool}`);
+  }
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /Customize/, "the README must document Devin Cloud Customize setup");
+  assert.match(readme, /Streamable HTTP/, "the README must explain the remote transport");
+  assert.match(readme, /SessionEnd/, "the README must explain why Cloud has no local hooks");
+});
+
+test("Gemini CLI extension manifest is valid and forwards every credential past the sanitizer", () => {
+  const source = "harnesses/gemini-cli";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/gemini-extension.json`);
+
+  assert.equal(manifest.name, "orrery");
+  assert.equal(manifest.version, version, "the extension version must match the repository version");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim() !== "", "the extension needs a description");
+
+  // Gemini CLI hands an extension only the safe variables plus the `envVar`s
+  // declared here, so an undeclared credential variable never reaches a hook.
+  const settings = new Map(manifest.settings.map((setting) => [setting.envVar, setting]));
+  for (const envVar of ["ORRERY_URL", "ORRERY_API_KEY", "ORRERY_API_KEY_FILE", "ORRERY_CONFIG_FILE"]) {
+    const setting = settings.get(envVar);
+    assert.ok(setting, `settings must declare ${envVar} so Gemini CLI allowlists it`);
+    assert.equal(typeof setting.name, "string");
+    assert.ok(setting.name.trim() !== "", `${envVar} needs a display name`);
+    assert.equal(typeof setting.description, "string");
+    assert.ok(setting.description.trim() !== "", `${envVar} needs a description`);
+  }
+  assert.equal(settings.get("ORRERY_API_KEY").sensitive, true,
+    "the API key must be stored in the OS keychain, not in a plain .env");
+
+  // Gemini CLI redacts `*KEY*`/`*TOKEN*`-shaped variables from an MCP server's
+  // inherited environment unless the server's `env` block forwards them.
+  const server = manifest.mcpServers?.orrery;
+  assert.ok(server, "expected mcpServers.orrery");
+  assert.equal(server.command, "node");
+  assert.deepEqual(server.args, ["${extensionPath}/scripts/mcp-stdio.mjs"]);
+  assert.equal(server.cwd, "${extensionPath}");
+  assert.equal(server.timeout, 600_000, "the inbox wait needs Gemini CLI's 10-minute budget");
+  assert.equal(server.trust, undefined, "extension manifests disallow `trust`");
+  for (const name of [
+    "ORRERY_URL",
+    "ORRERY_API_KEY",
+    "ORRERY_API_KEY_FILE",
+    "ORRERY_AGENT_KEY",
+    "ORRERY_AGENT_KEY_FILE",
+    "ORRERY_CONFIG_FILE",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+  ]) {
+    assert.equal(server.env?.[name], `$${name}`, `${name} must be forwarded with $VARIABLE syntax`);
+  }
+
+  assertHookCommands(source, "${extensionPath}");
+});
+
+test("Gemini CLI hooks config uses millisecond timeouts and never hooks the streaming AfterModel event", () => {
+  const source = "harnesses/gemini-cli";
+  const hooks = readJson(`${source}/hooks/hooks.json`);
+
+  assert.deepEqual(Object.keys(hooks.hooks).toSorted(), [
+    "AfterAgent",
+    "AfterTool",
+    "BeforeAgent",
+    "BeforeModel",
+    "BeforeTool",
+    "PreCompress",
+    "SessionEnd",
+    "SessionStart",
+  ]);
+  assert.ok(!Object.hasOwn(hooks.hooks, "AfterModel"),
+    "AfterModel fires once per streaming chunk and must never be hooked");
+
+  for (const [eventName, groups] of Object.entries(hooks.hooks)) {
+    for (const group of groups) {
+      for (const hook of group.hooks) {
+        assert.equal(hook.type, "command", `${eventName} hook must be a command`);
+        // Gemini CLI hook timeouts are milliseconds (default 60000), so a
+        // seconds-shaped value would be an order of magnitude too short.
+        assert.equal(typeof hook.timeout, "number", `${eventName} must declare a timeout`);
+        assert.ok(Number.isInteger(hook.timeout) && hook.timeout >= 1000 && hook.timeout <= 60_000,
+          `${eventName} timeout must be milliseconds, got ${hook.timeout}`);
+        assert.match(hook.command, /--stdout=empty-json\b/,
+          `${eventName} must declare the empty-JSON stdout contract`);
+        assert.ok(hook.command.includes("${extensionPath}/scripts/report-hook.mjs"),
+          `${eventName} must resolve the hook script through \${extensionPath}`);
+      }
+    }
+  }
+});
+
+test("Gemini CLI ships a square 1:1 logo and a README", () => {
+  const source = "harnesses/gemini-cli";
+  for (const asset of ["assets/logo.svg", "README.md", "hooks/hooks.json", "gemini-extension.json"]) {
+    assert.ok(existsSync(resolve(ROOT, source, asset)), `expected ${source}/${asset} to exist`);
+  }
+
+  assertLogo(source);
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /gemini extensions install \.\/harnesses\/gemini-cli/);
+  assert.match(readme, /gemini extensions config orrery/);
+  assert.match(readme, /sanitiz/i);
+  assert.match(readme, /config\.json/);
+  // Hooks only see the four canonical settings variables; the agent-key alias
+  // is forwarded to the MCP server only.
+  assert.match(readme, /the MCP transport also accepts `ORRERY_AGENT_KEY`/,
+    "the README must scope the ORRERY_AGENT_KEY alias to the MCP transport");
+  assert.match(readme, /agent-key aliases are honoured by the MCP transport only, not by hooks/);
+});
+
+// Antigravity's plugin schema is `additionalProperties: false` and its loader
+// reads `mcp_config.json` and a root-level `hooks.json`, so a single wrong key
+// or path silently disables a component. These are the only keys the strict
+// schema allows for this plugin; anything else is a validation error.
+const ANTIGRAVITY_MANIFEST_KEYS = new Set([
+  "$schema",
+  "name",
+  "displayName",
+  "version",
+  "description",
+  "logo",
+  "suggestedPrompts",
+  "author",
+  "homepage",
+  "repository",
+  "license",
+  "keywords",
+]);
+const ANTIGRAVITY_FLAT_EVENTS = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+const ANTIGRAVITY_MATCHER_EVENTS = ["PreToolUse", "PostToolUse"];
+
+/**
+ * One event's handler list, whatever shape Antigravity requires for it: a flat
+ * array for session, invocation, and stop events, or `{ matcher, hooks }`
+ * wrappers for the two tool events.
+ */
+function antigravityHandlers(entries, event) {
+  return ANTIGRAVITY_FLAT_EVENTS.includes(event)
+    ? entries
+    : entries.flatMap((wrapped) => wrapped.hooks);
+}
+
+test("Antigravity manifest conforms strictly to the Antigravity plugin schema", () => {
+  const source = "harnesses/antigravity";
+  const manifest = readJson(`${source}/plugin.json`);
+  const { version: repoVersion } = readJson("package.json");
+
+  for (const key of Object.keys(manifest)) {
+    assert.ok(ANTIGRAVITY_MANIFEST_KEYS.has(key), `plugin.json must not declare ${key}`);
+  }
+  for (const key of ANTIGRAVITY_MANIFEST_KEYS) {
+    assert.ok(Object.hasOwn(manifest, key), `plugin.json must declare ${key}`);
+  }
+
+  assert.equal(manifest.$schema, "https://antigravity.google/schemas/v1/plugin.json");
+  // `agy plugin validate --strict` and the Marketplace require lowercase kebab-case.
+  assert.equal(manifest.name, "orrery");
+  assert.match(manifest.name, /^[a-z0-9]+(-[a-z0-9]+)*$/);
+  assert.equal(manifest.displayName, "Orrery");
+  assert.equal(manifest.version, repoVersion, "the plugin version must match the repository version");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim().length > 0);
+
+  // Marketplace-ready branding: a bundled 1:1 square SVG, never a remote URL.
+  assert.equal(manifest.logo, "assets/logo.svg");
+  const logo = assertLogo(source, manifest.logo);
+  const [, width, height] = /width="(\d+)"\s+height="(\d+)"/.exec(logo) ?? [];
+  assert.ok(width !== undefined && width === height, "the logo must be 1:1");
+
+  assert.ok(Array.isArray(manifest.suggestedPrompts));
+  assert.ok(manifest.suggestedPrompts.length >= 1 && manifest.suggestedPrompts.length <= 3);
+  for (const prompt of manifest.suggestedPrompts) {
+    assert.match(prompt, /\S/, "a suggested prompt must not be blank");
+  }
+
+  assert.equal(manifest.author.name, "Forge Orbit");
+  assert.match(manifest.author.url, /^https:\/\//);
+  assert.match(manifest.homepage, /^https:\/\//);
+  assert.match(manifest.repository, /^https:\/\//);
+  assert.equal(manifest.license, "MIT");
+  assert.ok(Array.isArray(manifest.keywords) && manifest.keywords.length > 0);
+  for (const keyword of manifest.keywords) {
+    assert.match(keyword, /^[a-z0-9-]+$/, `keyword ${keyword} must be lowercase`);
+  }
+
+  // The Marketplace renders README.md as the pre-install detail view.
+  assert.ok(
+    readText(`${source}/README.md`).trim().length > 0,
+    "the plugin must ship a non-empty README.md",
+  );
+});
+
+test("Antigravity MCP config launches the synced stdio proxy and eagerly loads the inbox wait tool", () => {
+  const source = "harnesses/antigravity";
+  // Antigravity reads `mcp_config.json`; a `.mcp.json` would be silently ignored.
+  assert.equal(existsSync(resolve(ROOT, source, ".mcp.json")), false);
+
+  const mcp = readJson(`${source}/mcp_config.json`);
+  const server = mcp.mcpServers?.orrery;
+  assert.ok(server, "expected mcpServers.orrery");
+  assert.equal(server.command, "node");
+  assert.deepEqual(server.args, ["${PLUGIN_ROOT}/scripts/mcp-stdio.mjs"]);
+  // The inbox wait tool must stay inside Antigravity's default 180s per-tool budget.
+  assert.equal(server.timeoutSeconds, 180);
+  // Lazy loading costs an extra schema-discovery turn before the agent can wait.
+  assert.equal(server.tools?.orrery_wait_for_input?.eager, true);
+  assert.ok(existsSync(resolve(ROOT, source, "scripts/mcp-stdio.mjs")));
+});
+
+test("Antigravity root hooks.json uses a named group, flat vs wrapped arrays, and relative paths", () => {
+  const source = "harnesses/antigravity";
+  // Hooks live at the plugin root; `hooks/hooks.json` would never be loaded.
+  assert.equal(existsSync(resolve(ROOT, source, "hooks", "hooks.json")), false);
+
+  const config = readJson(`${source}/hooks.json`);
+  assert.deepEqual(Object.keys(config), ["orrery"], "top-level keys are named hook groups");
+  const group = config.orrery;
+  assert.deepEqual(
+    Object.keys(group).toSorted(),
+    [...ANTIGRAVITY_FLAT_EVENTS, ...ANTIGRAVITY_MATCHER_EVENTS].toSorted(),
+  );
+
+  for (const event of ANTIGRAVITY_FLAT_EVENTS) {
+    assert.ok(Array.isArray(group[event]) && group[event].length > 0, `${event} must declare handlers`);
+    for (const handler of group[event]) {
+      assert.ok(!Object.hasOwn(handler, "matcher"), `${event} takes a flat handler array`);
+      assert.ok(!Object.hasOwn(handler, "hooks"), `${event} takes a flat handler array`);
+    }
+  }
+
+  for (const event of ANTIGRAVITY_MATCHER_EVENTS) {
+    assert.ok(Array.isArray(group[event]) && group[event].length > 0, `${event} must declare groups`);
+    for (const wrapped of group[event]) {
+      assert.equal(wrapped.matcher, "*", `${event} must match every tool`);
+      assert.ok(Array.isArray(wrapped.hooks) && wrapped.hooks.length > 0);
+    }
+  }
+
+  for (const [event, handlers] of Object.entries(group)) {
+    for (const handler of antigravityHandlers(handlers, event)) {
+      assert.equal(handler.type, "command", `${event} hook must be a command`);
+      // Antigravity runs hook commands with cwd = <plugin-root>, so ${PLUGIN_ROOT}
+      // must not appear and the script path must stay relative.
+      assert.ok(
+        !handler.command.includes("${PLUGIN_ROOT}"),
+        `${event} hook must not use \${PLUGIN_ROOT}; cwd is already the plugin root`,
+      );
+      assert.match(
+        handler.command,
+        /^node \.\/scripts\/report-hook\.mjs --stdout=(empty-json|decision-allow)$/,
+        `${event} hook must invoke ./scripts/report-hook.mjs with one explicit stdout mode`,
+      );
+      // Hooks are synchronous: a tight handler budget keeps reporting off the agent loop.
+      assert.ok(Number.isInteger(handler.timeout) && handler.timeout > 0 && handler.timeout <= 5,
+        `${event} hook timeout must be a positive integer of at most 5 seconds`);
+    }
+  }
+
+  // `PreToolUse` gates tool execution, so it must answer allow JSON even on
+  // empty or malformed stdin; every other event answers an empty JSON object.
+  assert.match(group.PreToolUse[0].hooks[0].command, /--stdout=decision-allow$/);
+  for (const event of [...ANTIGRAVITY_FLAT_EVENTS, "PostToolUse"]) {
+    const [{ command }] = antigravityHandlers(group[event], event);
+    assert.match(command, /--stdout=empty-json$/, `${event} must emit {}`);
+  }
+
+  assert.ok(existsSync(resolve(ROOT, source, "scripts/report-hook.mjs")));
+});
+
+test("every Bridge Integration carries the same MCP transport", async () => {
+  const script = "scripts/mcp-stdio.mjs";
+  const ids = await bridgeIntegrations();
+  assert.deepEqual(ids, ALL_BRIDGE_INTEGRATIONS);
+  const canonical = readFileSync(resolve(ROOT, "shared", "mcp-stdio.mjs"));
+  for (const id of ids) {
+    assert.deepEqual(readFileSync(resolve(ROOT, "harnesses", id, script)), canonical, id);
+  }
 });
 
 test("every Bridge Integration bundles a byte-for-byte copy of the shared runtime", async () => {
   const ids = await bridgeIntegrations();
-  for (const required of ["claude-code", "codex"]) {
-    assert.ok(ids.includes(required), `${required} must be a Bridge Integration`);
-  }
+  assert.deepEqual(ids, ALL_BRIDGE_INTEGRATIONS);
+  assert.ok(
+    !ids.includes("devin-cloud"),
+    "devin-cloud is a Cloud MCP Integration, so `sync:shared` must leave it alone",
+  );
   for (const name of SHARED_MODULES) {
     const canonical = readFileSync(resolve(ROOT, "shared", name));
     for (const id of ids) {

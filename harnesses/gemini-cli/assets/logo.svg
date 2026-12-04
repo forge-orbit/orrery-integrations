@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Orrery">
+  <title>Orrery</title>
+  <rect width="128" height="128" rx="24" fill="#0B1020"/>
+  <g fill="none" stroke="#3B4A7A" stroke-width="3">
+    <circle cx="64" cy="64" r="44"/>
+    <circle cx="64" cy="64" r="30"/>
+    <circle cx="64" cy="64" r="16"/>
+  </g>
+  <circle cx="64" cy="64" r="9" fill="#FFC857"/>
+  <circle cx="108" cy="64" r="6" fill="#5BC0EB"/>
+  <circle cx="43" cy="38" r="5" fill="#9BC53D"/>
+  <circle cx="64" cy="80" r="4" fill="#E55934"/>
+</svg>
