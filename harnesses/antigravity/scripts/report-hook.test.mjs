@@ -10,6 +10,13 @@ const HOOK_PATH = fileURLToPath(new URL("./report-hook.mjs", import.meta.url));
 const AT = "2026-12-05T12:00:00.000Z";
 const CONVERSATION = "ec33ebf9-0cba-4100-8142-c61503f6c587";
 
+/**
+ * The only variables a child process inherits from this developer's shell.
+ * Nothing else — in particular no ambient `ORRERY_*` export and no real
+ * `~/.config/orrery/config.json` lookup — may satisfy a test by accident.
+ */
+const SAFE_BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
+
 /** A realistic Antigravity payload: camelCase system metadata plus private fields. */
 const payload = (overrides = {}) => ({
   hookEventName: "SessionStart",
@@ -23,10 +30,11 @@ const payload = (overrides = {}) => ({
   ...overrides,
 });
 
+/** A minimal child environment: the safe baseline plus explicit test variables only. */
 function cleanEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("ORRERY_")) delete env[key];
+  const env = {};
+  for (const name of SAFE_BASELINE_ENV_VARS) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   return { ...env, ...overrides };
 }

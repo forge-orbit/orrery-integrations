@@ -127,6 +127,17 @@ const ANTIGRAVITY_MANIFEST_KEYS = new Set([
 const ANTIGRAVITY_FLAT_EVENTS = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
 const ANTIGRAVITY_MATCHER_EVENTS = ["PreToolUse", "PostToolUse"];
 
+/**
+ * One event's handler list, whatever shape Antigravity requires for it: a flat
+ * array for session, invocation, and stop events, or `{ matcher, hooks }`
+ * wrappers for the two tool events.
+ */
+function antigravityHandlers(entries, event) {
+  return ANTIGRAVITY_FLAT_EVENTS.includes(event)
+    ? entries
+    : entries.flatMap((wrapped) => wrapped.hooks);
+}
+
 test("Antigravity manifest conforms strictly to the Antigravity plugin schema", () => {
   const source = "harnesses/antigravity";
   const manifest = readJson(`${source}/plugin.json`);
@@ -171,6 +182,12 @@ test("Antigravity manifest conforms strictly to the Antigravity plugin schema", 
   for (const keyword of manifest.keywords) {
     assert.match(keyword, /^[a-z0-9-]+$/, `keyword ${keyword} must be lowercase`);
   }
+
+  // The Marketplace renders README.md as the pre-install detail view.
+  assert.ok(
+    readText(`${source}/README.md`).trim().length > 0,
+    "the plugin must ship a non-empty README.md",
+  );
 });
 
 test("Antigravity MCP config launches the synced stdio proxy and eagerly loads the inbox wait tool", () => {
@@ -220,10 +237,7 @@ test("Antigravity root hooks.json uses a named group, flat vs wrapped arrays, an
   }
 
   for (const [event, handlers] of Object.entries(group)) {
-    const flat = ANTIGRAVITY_FLAT_EVENTS.includes(event)
-      ? handlers
-      : handlers.flatMap((wrapped) => wrapped.hooks);
-    for (const handler of flat) {
+    for (const handler of antigravityHandlers(handlers, event)) {
       assert.equal(handler.type, "command", `${event} hook must be a command`);
       // Antigravity runs hook commands with cwd = <plugin-root>, so ${PLUGIN_ROOT}
       // must not appear and the script path must stay relative.
@@ -246,21 +260,23 @@ test("Antigravity root hooks.json uses a named group, flat vs wrapped arrays, an
   // empty or malformed stdin; every other event answers an empty JSON object.
   assert.match(group.PreToolUse[0].hooks[0].command, /--stdout=decision-allow$/);
   for (const event of [...ANTIGRAVITY_FLAT_EVENTS, "PostToolUse"]) {
-    const command = ANTIGRAVITY_FLAT_EVENTS.includes(event)
-      ? group[event][0].command
-      : group[event][0].hooks[0].command;
+    const [{ command }] = antigravityHandlers(group[event], event);
     assert.match(command, /--stdout=empty-json$/, `${event} must emit {}`);
   }
 
   assert.ok(existsSync(resolve(ROOT, source, "scripts/report-hook.mjs")));
 });
 
-test("both installable packages carry the same MCP transport", () => {
+test("every Bridge Integration carries the same MCP transport", async () => {
   const script = "scripts/mcp-stdio.mjs";
-  assert.deepEqual(
-    readFileSync(resolve(ROOT, "harnesses/codex", script)),
-    readFileSync(resolve(ROOT, "harnesses/claude-code", script)),
-  );
+  const canonical = readFileSync(resolve(ROOT, "harnesses/claude-code", script));
+  for (const id of await bridgeIntegrations()) {
+    assert.deepEqual(
+      readFileSync(resolve(ROOT, "harnesses", id, script)),
+      canonical,
+      `harnesses/${id}/${script} must match every other Bridge Integration`,
+    );
+  }
 });
 
 test("every Bridge Integration bundles a byte-for-byte copy of the shared runtime", async () => {
