@@ -20,13 +20,16 @@ const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SHARED_DIR = join(ROOT, "shared");
 const HARNESSES_DIR = join(ROOT, "harnesses");
 
-/** Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime. */
-export async function bridgeIntegrations() {
-  const entries = await readdir(HARNESSES_DIR, { withFileTypes: true });
+/**
+ * Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime.
+ * Pass `harnessesDir` to inspect a fixture tree instead of this repository.
+ */
+export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
+  const entries = await readdir(harnessesDir, { withFileTypes: true });
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const scripts = join(HARNESSES_DIR, entry.name, "scripts");
+    const scripts = join(harnessesDir, entry.name, "scripts");
     const files = await readdir(scripts).catch(() => []);
     if (files.includes("report-hook.mjs")) ids.push(entry.name);
   }

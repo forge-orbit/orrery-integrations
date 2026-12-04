@@ -13,10 +13,10 @@
 // Usage: `node scripts/package-release.mjs [--out <dir>]`
 import { createHash } from "node:crypto";
 import { copyFile, chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { SHARED_MODULES } from "./sync-shared.mjs";
+import { SHARED_MODULES, bridgeIntegrations } from "./sync-shared.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 export const DEFAULT_OUT_DIR = join(ROOT, "dist", "release");
@@ -26,6 +26,11 @@ const EXCLUDED_FILE_NAMES = new Set([".DS_Store"]);
 const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "dist", "node_modules", "coverage"]);
 /** References that only resolve inside the monorepo, never in a bundle. */
 const MONOREPO_REFERENCE_PATTERNS = [/\.\.\/shared(?:\/|\b)/, /\.\.\/\.\.\//];
+const MARKDOWN_LINK = /\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+["'][^)]*["'])?\s*\)/g;
+const MARKDOWN_REFERENCE = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
+const QUOTED_RELATIVE = /["'](\.{1,2}\/[^"'\n]*)["']/g;
+const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs"]);
+const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
 
 /** Every Integration directory under `harnesses/`, sorted by ID. */
 export async function discoverIntegrations({ root = ROOT } = {}) {
@@ -39,13 +44,7 @@ export async function discoverIntegrations({ root = ROOT } = {}) {
 
 /** Every Bridge Integration: an Integration that ships a `scripts/report-hook.mjs`. */
 export async function discoverBridgeIntegrations({ root = ROOT } = {}) {
-  const integrations = await discoverIntegrations({ root });
-  const bridges = [];
-  for (const id of integrations) {
-    const files = await readdir(join(root, "harnesses", id, "scripts")).catch(() => []);
-    if (files.includes("report-hook.mjs")) bridges.push(id);
-  }
-  return bridges;
+  return bridgeIntegrations(join(root, "harnesses"));
 }
 
 /**
@@ -111,14 +110,45 @@ function looksLikeText(buffer) {
   return !buffer.includes(0);
 }
 
-function assertNoMonorepoReferences(text, relativePath) {
+/** Collect relative path references that must stay inside the bundle. */
+function relativeReferences(text, relativePath) {
+  const references = [];
+  const extension = posix.extname(relativePath).toLowerCase();
+  if (MARKDOWN_EXTENSIONS.has(extension)) {
+    for (const match of text.matchAll(MARKDOWN_LINK)) references.push(match[1]);
+    for (const match of text.matchAll(MARKDOWN_REFERENCE)) references.push(match[1]);
+  }
+  if (CODE_EXTENSIONS.has(extension)) {
+    for (const match of text.matchAll(QUOTED_RELATIVE)) references.push(match[1]);
+  }
+  return references;
+}
+
+/** True when `reference` climbs above the bundle root from `relativePath`. */
+function escapesBundle(relativePath, reference) {
+  if (reference.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(reference)) return false;
+  const target = reference.replace(/^<|>$/g, "").split(/[?#]/, 1)[0];
+  if (target !== ".." && !target.startsWith("./") && !target.startsWith("../")) return false;
+  const directory = posix.dirname(relativePath.split(sep).join("/"));
+  const resolved = posix.normalize(posix.join(directory, target));
+  return resolved === ".." || resolved.startsWith("../");
+}
+
+function assertNoMonorepoReferences(text, relativePath, displayPath = relativePath) {
   for (const pattern of MONOREPO_REFERENCE_PATTERNS) {
     if (pattern.test(text)) {
       throw new Error(
-        `Staged file ${relativePath} references the monorepo (${pattern}); `
+        `Staged file ${displayPath} references the monorepo (${pattern}); `
           + "a standalone bundle must not escape its own directory.",
       );
     }
+  }
+  for (const reference of relativeReferences(text, relativePath)) {
+    if (!escapesBundle(relativePath, reference)) continue;
+    throw new Error(
+      `Staged file ${displayPath} links outside its bundle (${reference}); `
+        + "a standalone bundle must not escape its own directory.",
+    );
   }
 }
 
@@ -135,7 +165,11 @@ async function stageBundle({ root, outDir, id }) {
     await chmod(destination, mode & 0o7777);
     const contents = await readFile(destination);
     if (looksLikeText(contents)) {
-      assertNoMonorepoReferences(contents.toString("utf8"), `harnesses/${id}/${file.relativePath}`);
+      assertNoMonorepoReferences(
+        contents.toString("utf8"),
+        file.relativePath,
+        `harnesses/${id}/${file.relativePath}`,
+      );
     }
     count += 1;
   }

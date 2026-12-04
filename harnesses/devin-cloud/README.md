@@ -9,8 +9,10 @@ workflow skill, and a logo.
 
 ## Why Cloud does not use local hooks
 
-The Devin Local Bridge Integration in [`harnesses/devin/`](../devin/) reports run lifecycle
-events from command hooks that run on your machine. Devin Cloud cannot support that contract:
+The Devin Local Bridge Integration in
+[`harnesses/devin/`](https://github.com/forge-orbit/orrery-integrations/tree/main/harnesses/devin)
+reports run lifecycle events from command hooks that run on your machine. Devin Cloud cannot
+support that contract:
 
 - **Cloud sessions never fire `SessionEnd`.** A run started from a cloud hook could never be
   ended, so Orrery would show runs that stay active forever.
@@ -84,5 +86,6 @@ or executed on the session VM.
 ## Local Devin CLI and Devin Desktop
 
 Cloud and local are separate on purpose. For Devin CLI and Devin Desktop (formerly Windsurf),
-install the Bridge Integration in [`harnesses/devin/`](../devin/), which reports lifecycle events
-from local command hooks and runs the bundled stdio MCP proxy.
+install the Bridge Integration in
+[`harnesses/devin/`](https://github.com/forge-orbit/orrery-integrations/tree/main/harnesses/devin),
+which reports lifecycle events from local command hooks and runs the bundled stdio MCP proxy.

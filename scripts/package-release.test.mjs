@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,22 @@ const BRIDGE_INTEGRATIONS = [
   "gemini-cli",
 ];
 const ALL_INTEGRATIONS = [...BRIDGE_INTEGRATIONS, "devin-cloud"].toSorted();
+const MANIFEST_FILES = {
+  antigravity: "plugin.json",
+  "claude-code": ".claude-plugin/plugin.json",
+  codex: ".codex-plugin/plugin.json",
+  cursor: ".cursor-plugin/plugin.json",
+  devin: ".devin-plugin/plugin.json",
+  "gemini-cli": "gemini-extension.json",
+};
+const HOOK_CONFIG_FILES = {
+  antigravity: "hooks.json",
+  "claude-code": "hooks/hooks.json",
+  codex: "hooks/hooks.json",
+  cursor: "hooks/hooks.json",
+  devin: "hooks.json",
+  "gemini-cli": "hooks/hooks.json",
+};
 const MCP_CONFIG_FILES = {
   antigravity: "mcp_config.json",
   "claude-code": ".mcp.json",
@@ -36,6 +52,12 @@ const MCP_CONFIG_FILES = {
   cursor: "mcp.json",
   devin: ".mcp.json",
   "gemini-cli": "gemini-extension.json",
+};
+const BUNDLED_LOGOS = {
+  antigravity: "assets/logo.svg",
+  cursor: "assets/logo.svg",
+  devin: "assets/logo.svg",
+  "gemini-cli": "assets/logo.svg",
 };
 const BASELINE_ENV_VARS = ["PATH", "HOME", "USERPROFILE", "SystemRoot"];
 const DISK_KEY = "release-test-disk-key";
@@ -51,6 +73,32 @@ async function walkFiles(directory) {
     }
   }
   return files.toSorted();
+}
+
+/** Every `command` string anywhere in a Harness hook configuration. */
+function collectHookCommands(value, commands = []) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectHookCommands(item, commands);
+  } else if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "command" && typeof child === "string") commands.push(child);
+      else collectHookCommands(child, commands);
+    }
+  }
+  return commands;
+}
+
+/** Expand a staged Harness path variable against its standalone bundle. */
+function expandBundlePath(value, bundleDir) {
+  return value.replace(/\$\{(?:[A-Z_]*PLUGIN_ROOT|extensionPath)\}/g, bundleDir);
+}
+
+/** A temp output path that does not exist yet, with cleanup registered. */
+async function absentOutput(t, prefix) {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  await rm(directory, { recursive: true, force: true });
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
 }
 
 /** A minimal USTAR reader: enough to inspect names, sizes, and mode bits. */
@@ -184,18 +232,17 @@ async function spawnStagedMcp(t, {
   const config = JSON.parse(
     await readFile(join(bundleDir, configFileOnDisk), "utf8"),
   ).mcpServers.orrery;
-  const expand = (value) =>
-    value.replace(/\$\{(?:[A-Z_]*PLUGIN_ROOT|extensionPath)\}/g, bundleDir);
-  const args = config.args.map(expand);
+  assert.equal(config.command, "node", `${id} must launch its staged transport with node`);
+  const args = config.args.map((value) => expandBundlePath(value, bundleDir));
   const cwd = config.cwd
-    ? resolve(bundleDir, expand(config.cwd))
+    ? resolve(bundleDir, expandBundlePath(config.cwd, bundleDir))
     : workDir;
   const script = resolve(cwd, args[0]);
   assert.ok(script.startsWith(`${bundleDir}${sep}`),
     `${id} must run its own staged script, got ${script}`);
   assert.ok(existsSync(script), `staged script is missing: ${script}`);
   const env = manifestChildEnv(config, { ORRERY_CONFIG_FILE: configFile });
-  const child = spawn(process.execPath, args, {
+  const child = spawn(config.command, args, {
     cwd,
     env,
     stdio: ["pipe", "pipe", "inherit"],
@@ -204,18 +251,22 @@ async function spawnStagedMcp(t, {
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let sequence = 0;
   const call = async (method, params = {}) => {
-    const id = ++sequence;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    const requestId = ++sequence;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params })}\n`);
     const line = await lines.next();
-    assert.equal(line.done, false, `${id} staged MCP command should respond`);
+    assert.equal(line.done, false, `${id} staged MCP command should respond to ${method}`);
     const message = JSON.parse(line.value);
-    assert.equal(message.id, id);
+    assert.equal(message.id, requestId, `${id} responded to the wrong request`);
     return message;
   };
   return { call, child, env, script };
 }
 
-async function writeFixtureRepo(t, { drift = false, executable = false } = {}) {
+async function writeFixtureRepo(t, {
+  drift = false,
+  executable = false,
+  files = {},
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "orrery-release-fixture-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "shared"), { recursive: true });
@@ -224,7 +275,8 @@ async function writeFixtureRepo(t, { drift = false, executable = false } = {}) {
   }
   await writeFile(join(root, "package.json"),
     `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
-  const scripts = join(root, "harnesses", "fixture", "scripts");
+  const fixtureRoot = join(root, "harnesses", "fixture");
+  const scripts = join(fixtureRoot, "scripts");
   await mkdir(scripts, { recursive: true });
   await writeFile(join(scripts, "report-hook.mjs"), "// fixture hook\n");
   for (const name of SHARED_MODULES) {
@@ -234,6 +286,11 @@ async function writeFixtureRepo(t, { drift = false, executable = false } = {}) {
     await writeFile(join(scripts, name), contents);
   }
   await chmod(join(scripts, "report-hook.mjs"), executable ? 0o755 : 0o644);
+  for (const [relativePath, contents] of Object.entries(files)) {
+    const destination = join(fixtureRoot, relativePath);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, contents);
+  }
   return root;
 }
 
@@ -305,6 +362,61 @@ test("release packaging stages, archives, and runs every Integration outside the
           `mode mismatch for ${id}/${relativePath.split(sep).join("/")}`,
         );
       }
+    }
+  });
+
+  await t.test("stages complete manifests, hooks, MCP configs, READMEs, and logos", async () => {
+    for (const id of BRIDGE_INTEGRATIONS) {
+      const bundleDir = join(outDir, "bundles", id);
+
+      const manifest = JSON.parse(
+        await readFile(join(bundleDir, MANIFEST_FILES[id]), "utf8"),
+      );
+      assert.equal(manifest.name, "orrery", `${id} manifest name`);
+      assert.equal(manifest.version, repoVersion, `${id} manifest version`);
+      assert.ok(
+        typeof manifest.description === "string" && manifest.description.trim() !== "",
+        `${id} manifest description`,
+      );
+      if (id !== "gemini-cli") {
+        assert.equal(manifest.author?.name, "Forge Orbit", `${id} manifest author`);
+      }
+      if (manifest.logo) {
+        assert.ok(existsSync(join(bundleDir, manifest.logo)),
+          `${id} manifest logo is missing: ${manifest.logo}`);
+      }
+      if (BUNDLED_LOGOS[id]) {
+        assert.ok(existsSync(join(bundleDir, BUNDLED_LOGOS[id])),
+          `${id} bundled logo is missing: ${BUNDLED_LOGOS[id]}`);
+      }
+
+      const hooks = JSON.parse(
+        await readFile(join(bundleDir, HOOK_CONFIG_FILES[id]), "utf8"),
+      );
+      const commands = collectHookCommands(hooks);
+      assert.ok(commands.length > 0, `${id} hook config declares no commands`);
+      for (const command of commands) {
+        assert.ok(command.includes("report-hook.mjs"),
+          `${id} hook must run its staged report-hook.mjs: ${command}`);
+        assert.match(command, /--stdout=(?:none|empty-json|permission-allow|decision-allow)\b/,
+          `${id} hook must declare an explicit stdout mode: ${command}`);
+      }
+
+      const mcp = JSON.parse(
+        await readFile(join(bundleDir, MCP_CONFIG_FILES[id]), "utf8"),
+      );
+      const server = mcp.mcpServers?.orrery;
+      assert.ok(server, `${id} must declare mcpServers.orrery`);
+      assert.equal(server.command, "node", `${id} MCP server must launch node`);
+      assert.ok(Array.isArray(server.args) && server.args.length > 0,
+        `${id} MCP server must declare args`);
+      const script = resolve(bundleDir, expandBundlePath(server.args[0], bundleDir));
+      assert.ok(script.startsWith(`${join(bundleDir, "scripts")}${sep}`),
+        `${id} MCP server must run its staged transport: ${script}`);
+      assert.ok(existsSync(script), `${id} staged transport is missing: ${script}`);
+
+      const readme = await readFile(join(bundleDir, "README.md"), "utf8");
+      assert.ok(readme.trim().length > 0, `${id} staged README.md is empty`);
     }
   });
 
@@ -395,9 +507,7 @@ test("release packaging stages, archives, and runs every Integration outside the
 
 test("the packager refuses a drifted bundled shared runtime before staging", async (t) => {
   const root = await writeFixtureRepo(t, { drift: true });
-  const outDir = await mkdtemp(join(tmpdir(), "orrery-release-drift-out-"));
-  await rm(outDir, { recursive: true, force: true });
-  t.after(() => rm(outDir, { recursive: true, force: true }));
+  const outDir = await absentOutput(t, "orrery-release-drift-out-");
 
   await assert.rejects(
     packageRelease({ root, outDir }),
@@ -406,11 +516,67 @@ test("the packager refuses a drifted bundled shared runtime before staging", asy
   assert.equal(existsSync(outDir), false, "the packager must not create an output directory on drift");
 });
 
+test("excluded files and directories never reach a fixture bundle or archive", async (t) => {
+  const root = await writeFixtureRepo(t, {
+    files: {
+      ".DS_Store": "junk",
+      "node_modules/junk.txt": "junk",
+      "scripts/notes.test.mjs": "// test file\n",
+    },
+  });
+  const outDir = await absentOutput(t, "orrery-release-exclude-out-");
+  const release = await packageRelease({ root, outDir });
+  const bundleDir = join(outDir, "bundles", "fixture");
+
+  const staged = (await walkFiles(bundleDir)).map((file) =>
+    relative(bundleDir, file).split(sep).join("/"));
+  const archived = parseTar(gunzipSync(await readFile(release.archives[0].path)))
+    .map(({ path }) => path);
+  for (const forbidden of [".DS_Store", "node_modules/junk.txt", "scripts/notes.test.mjs"]) {
+    assert.ok(!staged.includes(forbidden), `${forbidden} was staged`);
+    assert.ok(!archived.includes(forbidden), `${forbidden} was archived`);
+  }
+});
+
+test("the packager rejects a root-level JS import that escapes the bundle", async (t) => {
+  const root = await writeFixtureRepo(t, {
+    files: { "escape.mjs": 'import "../shared/credentials.mjs";\n' },
+  });
+  const outDir = await absentOutput(t, "orrery-release-js-escape-out-");
+
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /escape|outside its bundle|monorepo/i,
+  );
+});
+
+test("the packager resolves JS imports against the bundle root and rejects escapes", async (t) => {
+  const root = await writeFixtureRepo(t, {
+    files: { "escape.mjs": 'import "../devin/plugin.json";\n' },
+  });
+  const outDir = await absentOutput(t, "orrery-release-js-resolve-out-");
+
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /outside its bundle/i,
+  );
+});
+
+test("the packager rejects a root-level Markdown link that escapes the bundle", async (t) => {
+  const root = await writeFixtureRepo(t, {
+    files: { "README.md": "See [the other plugin](../devin/).\n" },
+  });
+  const outDir = await absentOutput(t, "orrery-release-md-escape-out-");
+
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /outside its bundle/i,
+  );
+});
+
 test("the drift guard accepts a synced fixture and archives executable bits", async (t) => {
   const root = await writeFixtureRepo(t, { executable: true });
-  const outDir = await mkdtemp(join(tmpdir(), "orrery-release-exec-out-"));
-  t.after(() => rm(outDir, { recursive: true, force: true }));
-  await rm(outDir, { recursive: true, force: true });
+  const outDir = await absentOutput(t, "orrery-release-exec-out-");
 
   const release = await packageRelease({ root, outDir });
   const staged = join(outDir, "bundles", "fixture", "scripts", "report-hook.mjs");

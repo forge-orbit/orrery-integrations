@@ -94,7 +94,7 @@ Requires Node.js 22 or later.
 This plugin declares `"platforms": ["local"]`, so it activates on Devin CLI and Devin Desktop only.
 Devin Cloud sessions never fire `SessionEnd` and expose no outbound session webhooks, so Cloud
 uses a separate lightweight Cloud MCP Integration instead: see
-[`harnesses/devin-cloud/`](../devin-cloud/).
+[`harnesses/devin-cloud/`](https://github.com/forge-orbit/orrery-integrations/tree/main/harnesses/devin-cloud).
 
 ## Environment Variables
 

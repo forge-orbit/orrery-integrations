@@ -41,12 +41,14 @@ If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KE
 
 ### Local `config.json` Credential Source
 
-When no Orrery environment variable is set, the Integration reads a config file from the first existing location:
+When no Orrery environment variable is set, the Integration resolves exactly one config path by precedence and uses only that path:
 
 1. `ORRERY_CONFIG_FILE` (explicit override)
 2. `$XDG_CONFIG_HOME/orrery/config.json` (when `XDG_CONFIG_HOME` is set)
 3. On Windows: `%APPDATA%\orrery\config.json`
 4. On POSIX: `~/.config/orrery/config.json`
+
+A configured higher-precedence path is authoritative: when `ORRERY_CONFIG_FILE` (or `XDG_CONFIG_HOME`) is set, a missing file there is an error and the Integration does not fall through to a lower-precedence location.
 
 ```json
 {
@@ -61,7 +63,7 @@ When no Orrery environment variable is set, the Integration reads a config file 
 - Raw inline keys inside `config.json` are rejected. Keep the secret in a separate restricted file (`0600` where the platform supports it).
 - There is **no implicit `localhost` default**. Unconfigured lifecycle hooks are silent exit-`0` no-ops; an unconfigured MCP transport returns an actionable error.
 
-The `config.json` source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports. Gemini CLI's environment sanitizer is handled by the extension manifest, which explicitly forwards every credential variable.
+The `config.json` source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports. Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
 
 ## Quick Install
 
