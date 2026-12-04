@@ -31,8 +31,10 @@ The check covers one wait, at most one replacement, and the protocol boundary. T
 
 ## Prove the check catches a break
 
-Copy one shipped bridge to a scratch directory. Remove the `sessionId` field from the arguments passed to `renew_claim` in the scratch copy. Pass the copied file to the checker. Require failure with a trace where the server renewed the replacement session. Delete the scratch copy and rerun the normal command.
+Copy one shipped bridge's `scripts/` directory to a scratch directory. Remove the `sessionId` field from the arguments passed to `renew_claim` in the scratch copy. Pass the copied `mcp-stdio.mjs` to the checker. Require failure with a trace where the server renewed the replacement session. Delete the scratch copy and rerun the normal command.
+
+Copy the whole `scripts/` directory, not just `mcp-stdio.mjs`: the bridge imports `./credentials.mjs` from its own directory.
 
 ## Coverage record
 
-Synced to integrations commit `66d2830c72d47ffe7f82ff3f280645c4a36d3602`. Covered code is `waitForInput` and `call` in both `harnesses/*/scripts/mcp-stdio.mjs` copies. Inspect changes to these functions and to the server's `renew_claim` contract before trusting a pass. When semantics change, update the trace fixture, rerun the check and the scratch break, and then update the sync commit. Use `/maintain-formal-verification-skill` to reconcile later changes.
+Synced to integrations commit `6bd5649d49c4ee11f57b49899ea61bb8fed9f1d5`. Covered code is `waitForInput` and `call` in `shared/mcp-stdio.mjs`, which `node scripts/sync-shared.mjs` copies verbatim into both `harnesses/*/scripts/mcp-stdio.mjs` copies. Edit `shared/`, never a bundled copy. Inspect changes to these functions and to the server's `renew_claim` contract before trusting a pass. When semantics change, update the trace fixture, rerun the check and the scratch break, and then update the sync commit. Use `/maintain-formal-verification-skill` to reconcile later changes.
