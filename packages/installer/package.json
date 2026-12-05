@@ -6,7 +6,7 @@
   "description": "Installer for Orrery Integrations: detect Harnesses, install each Integration, configure credentials, and verify /mcp.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/forge-orbit/orrery-integrations.git",
+    "url": "git+https://github.com/forge-orbit/orrery-integrations.git",
     "directory": "packages/installer"
   },
   "publishConfig": {
@@ -16,8 +16,8 @@
     "node": ">=22"
   },
   "bin": {
-    "orrery-integrations": "./bin/orrery-integrations.mjs",
-    "orrery-install": "./bin/orrery-integrations.mjs"
+    "orrery-integrations": "bin/orrery-integrations.mjs",
+    "orrery-install": "bin/orrery-integrations.mjs"
   },
   "files": [
     "bin",
