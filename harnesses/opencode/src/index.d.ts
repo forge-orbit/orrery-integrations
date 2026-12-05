@@ -115,6 +115,7 @@ export interface ResolveOrreryCredentialsInput {
   options?: Record<string, unknown>;
   env?: Record<string, string | undefined>;
   platform?: string;
+  directory?: string;
   readFile?: (path: string, encoding: "utf8") => Promise<string>;
 }
 

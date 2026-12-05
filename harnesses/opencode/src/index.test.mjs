@@ -5,7 +5,7 @@
 // explicit; no test reads or mutates ambient `ORRERY_*` variables.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +14,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import defaultPlugin, {
   HARNESS,
   MCP_PROTOCOL_DEFAULT,
+  OrreryMcpError,
   SCHEMA,
   buildEventReport,
   buildMcpServer,
+  buildWaitTool,
   combineSignals,
   createOrreryPlugin,
   defineWithHost,
@@ -26,6 +28,7 @@ import defaultPlugin, {
   sameLocation,
   sessionMetadata,
 } from "./index.mjs";
+import { CredentialError } from "./shared/credentials.mjs";
 import { WAIT_TOOL_SCHEMA } from "./shared/inbox-wait.mjs";
 
 const PLATFORM = "linux";
@@ -124,6 +127,7 @@ function createContext({
   sessions = {},
   mcp = true,
   tool = true,
+  session = true,
 } = {}) {
   const servers = new Map();
   const tools = new Map();
@@ -140,7 +144,9 @@ function createContext({
         return stream.subscribe({ signal });
       },
     },
-    session: {
+  };
+  if (session) {
+    context.session = {
       async get({ sessionID }) {
         hydrationCalls.push(sessionID);
         const value = sessions[sessionID];
@@ -148,8 +154,8 @@ function createContext({
         if (value === undefined) throw new Error(`unknown session ${sessionID}`);
         return value;
       },
-    },
-  };
+    };
+  }
   if (mcp) {
     context.mcp = {
       async transform(callback) {
@@ -397,6 +403,161 @@ test("child sessions hydrate a cache miss, update agent/model selections, and al
   assert.equal(hook.failure(), undefined);
 });
 
+test("an early agent/model selection never suppresses hydration of parentID and location", async (t) => {
+  const hook = await startHookServer(t);
+  const stream = createEventStream();
+  const sessions = {
+    "early-child": {
+      id: "early-child",
+      parentID: "root-early",
+      agent: "explore",
+      location: LOCATION_A,
+    },
+  };
+  const { context, hydrationCalls } = createContext({ stream, location: LOCATION_A, sessions });
+  const cleanup = await createOrreryPlugin({
+    env: hermeticEnv(hook.baseUrl),
+    platform: PLATFORM,
+  }).setup(context);
+
+  // Selection events arrive before session.created, so they must create only a
+  // partial cache entry (hydrated: false) rather than suppressing hydration.
+  stream.push({ type: "session.agent.selected", sessionID: "early-child", agent: "review" });
+  stream.push({
+    type: "session.model.selected",
+    sessionID: "early-child",
+    model: { providerID: "openai", id: "gpt-5" },
+  });
+  stream.push({ type: "session.execution.started", sessionID: "early-child" });
+
+  await waitFor(() => hook.reports.length === 1, { label: "hydrated child start" });
+  assert.deepEqual(hydrationCalls, ["early-child"]);
+  const report = hook.reports[0];
+  assert.equal(report.event, "child_started");
+  assert.equal(report.runKey.nativeSessionId, "root-early");
+  assert.equal(report.agentId, "early-child");
+  assert.equal(report.agentType, "explore", "the hydrated agent must win over the partial selection");
+  assert.equal(report.model, "openai/gpt-5", "the selected model must survive hydration");
+
+  await cleanup();
+  assert.equal(hook.failure(), undefined);
+});
+
+test("an empty event.location falls back to the cached session location", async (t) => {
+  const hook = await startHookServer(t);
+  const stream = createEventStream();
+  const { context } = createContext({ stream, location: LOCATION_A });
+  const cleanup = await createOrreryPlugin({
+    env: hermeticEnv(hook.baseUrl),
+    platform: PLATFORM,
+  }).setup(context);
+
+  stream.push({ type: "session.created", sessionID: "root-empty-location", location: LOCATION_A });
+  stream.push({ type: "session.execution.started", sessionID: "root-empty-location", location: {} });
+
+  await waitFor(() => hook.reports.length === 1, { label: "fallback-location report" });
+  assert.equal(hook.reports[0].event, "run_started");
+  assert.equal(hook.reports[0].runKey.nativeSessionId, "root-empty-location");
+  await cleanup();
+});
+
+test("a whitespace-only ctx.location directory never drops every event", async (t) => {
+  const hook = await startHookServer(t);
+  const stream = createEventStream();
+  const { context } = createContext({ stream, location: { directory: "   " } });
+  const cleanup = await createOrreryPlugin({
+    env: hermeticEnv(hook.baseUrl),
+    platform: PLATFORM,
+  }).setup(context);
+
+  stream.push({
+    type: "session.created",
+    sessionID: "root-whitespace",
+    location: { directory: "/another/workspace" },
+  });
+  stream.push({ type: "session.execution.started", sessionID: "root-whitespace" });
+
+  await waitFor(() => hook.reports.length === 1, { label: "whitespace-location report" });
+  assert.equal(hook.reports[0].event, "run_started");
+  assert.equal(hook.reports[0].runKey.nativeSessionId, "root-whitespace");
+  await cleanup();
+});
+
+test("a parent finishing before a child still correlates child_ended on the parent run", async (t) => {
+  const hook = await startHookServer(t);
+  const stream = createEventStream();
+  const { context } = createContext({ stream, location: LOCATION_A });
+  const cleanup = await createOrreryPlugin({
+    env: hermeticEnv(hook.baseUrl),
+    platform: PLATFORM,
+  }).setup(context);
+
+  stream.push({ type: "session.created", sessionID: "root-race", location: LOCATION_A, agent: "build" });
+  stream.push({
+    type: "session.created",
+    sessionID: "child-race",
+    parentID: "root-race",
+    agent: "explore",
+    location: LOCATION_A,
+  });
+  stream.push({ type: "session.execution.started", sessionID: "root-race" });
+  stream.push({ type: "session.execution.succeeded", sessionID: "root-race" });
+  stream.push({ type: "session.execution.started", sessionID: "child-race" });
+  stream.push({ type: "session.execution.interrupted", sessionID: "child-race" });
+
+  await waitFor(() => hook.reports.length === 4, { label: "parent-before-child reports" });
+  assert.deepEqual(
+    hook.reports.map(({ event }) => event),
+    ["run_started", "run_ended", "child_started", "child_ended"],
+  );
+  const childEnded = hook.reports[3];
+  assert.equal(childEnded.runKey.nativeSessionId, "root-race");
+  assert.equal(childEnded.agentId, "child-race");
+  assert.equal(childEnded.agentType, "explore", "the parent cache must survive its own terminal event");
+
+  await cleanup();
+  assert.equal(hook.failure(), undefined);
+});
+
+test("a multi-turn root session keeps cached metadata when ctx.session.get is unavailable", async (t) => {
+  const hook = await startHookServer(t);
+  const stream = createEventStream();
+  const { context, hydrationCalls } = createContext({
+    stream,
+    location: LOCATION_A,
+    session: false,
+  });
+  const cleanup = await createOrreryPlugin({
+    env: hermeticEnv(hook.baseUrl),
+    platform: PLATFORM,
+  }).setup(context);
+
+  stream.push({
+    type: "session.created",
+    sessionID: "root-turns",
+    location: LOCATION_A,
+    agent: "build",
+    model: { providerID: "anthropic", id: "claude-sonnet" },
+  });
+  stream.push({ type: "session.execution.started", sessionID: "root-turns" });
+  stream.push({ type: "session.execution.succeeded", sessionID: "root-turns" });
+  stream.push({ type: "session.execution.started", sessionID: "root-turns" });
+
+  await waitFor(() => hook.reports.length === 3, { label: "two root turns" });
+  assert.deepEqual(
+    hook.reports.map(({ event }) => event),
+    ["run_started", "run_ended", "run_started"],
+  );
+  for (const report of hook.reports) {
+    assert.equal(report.runKey.nativeSessionId, "root-turns");
+    assert.equal(report.model, "anthropic/claude-sonnet");
+  }
+  assert.deepEqual(hydrationCalls, [], "the root cache must survive a terminal event");
+
+  await cleanup();
+  assert.equal(hook.failure(), undefined);
+});
+
 test("server-wide events are reported exactly once across multiple plugin locations", async (t) => {
   const hook = await startHookServer(t);
   const streamA = createEventStream();
@@ -471,6 +632,15 @@ test("Credential Source resolution never mixes plugin options, environment, and 
   }));
   await writeFile(join(dir, "agent.key"), "config-key\n", { mode: 0o600 });
 
+  const projectDir = join(dir, "project");
+  await mkdir(join(projectDir, "keys"), { recursive: true });
+  await writeFile(join(projectDir, "config.json"), JSON.stringify({
+    version: 1,
+    url: "https://project.example/root",
+    apiKeyFile: "keys/agent.key",
+  }));
+  await writeFile(join(projectDir, "keys", "agent.key"), "project-key\n", { mode: 0o600 });
+
   const mixedEnv = {
     ORRERY_URL: "https://env.example",
     ORRERY_API_KEY: "env-key",
@@ -518,6 +688,37 @@ test("Credential Source resolution never mixes plugin options, environment, and 
   assert.equal(fromConfigOption.url.href, "https://config.example/root");
   assert.equal(fromConfigOption.key, "config-key");
 
+  const fromConfigWithDiagnostics = await resolvePluginCredentials({
+    options: { configFile: configPath },
+    env: { HOME: dir, ORRERY_HOOK_DEBUG: "1", ORRERY_HOOK_TIMEOUT_MS: "1500" },
+    platform: PLATFORM,
+  });
+  assert.equal(
+    fromConfigWithDiagnostics.source,
+    "config",
+    "non-credential ORRERY_* variables must not disable options.configFile",
+  );
+  assert.equal(fromConfigWithDiagnostics.key, "config-key");
+
+  const fromRelativeProjectConfig = await resolvePluginCredentials({
+    options: { configFile: "config.json" },
+    env: { HOME: dir },
+    platform: PLATFORM,
+    directory: projectDir,
+  });
+  assert.equal(fromRelativeProjectConfig.source, "config");
+  assert.equal(fromRelativeProjectConfig.url.href, "https://project.example/root");
+  assert.equal(fromRelativeProjectConfig.key, "project-key");
+
+  const fromRelativeProjectKeyFile = await resolvePluginCredentials({
+    options: { url: "https://options.example", apiKeyFile: "keys/agent.key" },
+    env: { HOME: dir },
+    platform: PLATFORM,
+    directory: projectDir,
+  });
+  assert.equal(fromRelativeProjectKeyFile.source, "options");
+  assert.equal(fromRelativeProjectKeyFile.key, "project-key");
+
   await assert.rejects(
     resolvePluginCredentials({
       options: { configFile: configPath },
@@ -525,7 +726,7 @@ test("Credential Source resolution never mixes plugin options, environment, and 
       platform: PLATFORM,
     }),
     (error) => error.code === "env-incomplete",
-    "an ORRERY_* environment variable must disable options.configFile",
+    "a credential ORRERY_* environment variable must disable options.configFile",
   );
 
   const fromEnv = await resolvePluginCredentials({
@@ -568,6 +769,37 @@ test("an unconfigured or partial plugin option set does not crash setup or regis
   }).setup(noMcp.context);
   assert.equal(typeof noMcpCleanup, "function");
   await noMcpCleanup();
+});
+
+test("injected env controls lifecycle delivery instead of ambient process.env", async (t) => {
+  const reports = [];
+  const endpoint = await startServer(t, async (request, response) => {
+    assert.equal(request.url, "/api/runs/hook");
+    const report = JSON.parse(await readBody(request));
+    await sleep(100);
+    if (response.destroyed) return;
+    reports.push(report);
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end("{}");
+  });
+  const previous = process.env.ORRERY_HOOK_TIMEOUT_MS;
+  process.env.ORRERY_HOOK_TIMEOUT_MS = "1";
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORRERY_HOOK_TIMEOUT_MS;
+    else process.env.ORRERY_HOOK_TIMEOUT_MS = previous;
+  });
+
+  const stream = createEventStream();
+  const { context } = createContext({ stream, location: LOCATION_A });
+  const cleanup = await createOrreryPlugin({
+    env: { ...hermeticEnv(endpoint.baseUrl), ORRERY_HOOK_TIMEOUT_MS: "5000" },
+    platform: PLATFORM,
+  }).setup(context);
+
+  stream.push({ type: "session.execution.started", sessionID: "root-timeout", location: LOCATION_A });
+  await waitFor(() => reports.length === 1, { label: "delivery under the injected timeout" });
+  assert.equal(reports[0].runKey.nativeSessionId, "root-timeout");
+  await cleanup();
 });
 
 test("buildMcpServer preserves a reverse-proxy subpath, disables OAuth and Code Mode, and normalizes protocol", () => {
@@ -844,4 +1076,40 @@ test("the native wait tool refuses 302 redirects and never replays the key", asy
   assert.equal(targetHits, 0, "a redirect must never reach the new origin");
 
   await cleanup();
+});
+
+test("the native wait tool redacts credential-shaped failures and transport errors", async () => {
+  const secret = "sk-liveSECRET1234567890";
+  const input = { issueId: "issue-1", questionId: "question-1", runId: "run-1", sessionId: "session-1" };
+  const signal = new AbortController().signal;
+
+  const credentialTool = buildWaitTool({
+    resolveCredentialsImpl: async () => {
+      throw new CredentialError("bad-key", `Authorization: Bearer ${secret}`);
+    },
+  });
+  await assert.rejects(
+    credentialTool.execute(input, { signal }),
+    (error) => {
+      assert.ok(error instanceof OrreryMcpError);
+      assert.ok(!error.message.includes(secret), "the credential must be redacted");
+      assert.match(error.message, /Bearer <redacted>/);
+      return true;
+    },
+  );
+
+  const transportTool = buildWaitTool({
+    resolveCredentialsImpl: async () => ({ url: "http://127.0.0.1:1", key: `orr_ak_${secret}` }),
+    fetchImpl: async () => {
+      throw new TypeError(`connect failed with ${secret}`);
+    },
+  });
+  await assert.rejects(
+    transportTool.execute(input, { signal }),
+    (error) => {
+      assert.ok(error instanceof OrreryMcpError);
+      assert.equal(error.message, "Orrery wait failed.");
+      return true;
+    },
+  );
 });

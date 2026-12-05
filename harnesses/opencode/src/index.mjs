@@ -24,6 +24,7 @@ import {
   parseBaseUrl,
   resolveCredentials,
   trimmed,
+  usesEnvCredentialSource,
   withPath,
 } from "./shared/credentials.mjs";
 import {
@@ -66,10 +67,26 @@ const EMPTY_METADATA = Object.freeze({
   agent: null,
   model: null,
   location: null,
+  hydrated: false,
 });
 
 function asObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function mergeMetadata(existing, incoming, hydrated) {
+  const previous = existing ?? EMPTY_METADATA;
+  const incomingLocation = incoming?.location;
+  const location = locationKey(incomingLocation) !== null
+    ? incomingLocation
+    : previous.location ?? incomingLocation ?? null;
+  return {
+    parentID: trimmed(incoming?.parentID) ?? previous.parentID ?? null,
+    agent: trimmed(incoming?.agent) ?? previous.agent ?? null,
+    model: trimmed(incoming?.model) ?? previous.model ?? null,
+    location,
+    hydrated,
+  };
 }
 
 /**
@@ -111,23 +128,19 @@ function pathApi(platform) {
   return platform === "win32" ? win32 : posix;
 }
 
-function hasAnyOrreryEnv(env) {
-  return Object.entries(asObject(env)).some(
-    ([name, value]) => name.startsWith("ORRERY_") && trimmed(value) !== null,
-  );
-}
-
-function keyFilePath(value, env, platform) {
+function optionPath(value, env, platform, directory) {
   const expanded = expandTilde(value, env, platform);
   if (expanded === null) return null;
   const path = pathApi(platform);
-  return path.isAbsolute(expanded) ? expanded : path.resolve(expanded);
+  if (path.isAbsolute(expanded)) return expanded;
+  const base = trimmed(directory);
+  return base === null ? path.resolve(expanded) : path.resolve(base, expanded);
 }
 
-async function readOptionsKey(options, { env, platform, readFile }) {
+async function readOptionsKey(options, { env, platform, readFile, directory }) {
   const inline = trimmed(options.apiKey);
   if (inline !== null) return inline;
-  const file = keyFilePath(options.apiKeyFile, env, platform);
+  const file = optionPath(options.apiKeyFile, env, platform, directory);
   if (file === null) return null;
   let text;
   try {
@@ -156,15 +169,19 @@ async function readOptionsKey(options, { env, platform, readFile }) {
  * 1. If any `options.url`, `options.apiKey`, or `options.apiKeyFile` is
  *    non-empty, only the options are read. A partial or invalid set throws; it
  *    never borrows an environment value or `config.json`.
- * 2. Otherwise, an `options.configFile` is used only when the environment has
- *    no non-empty `ORRERY_*` variable at all.
+ * 2. Otherwise, an `options.configFile` is used only when no credential
+ *    environment variable selects the environment Credential Source.
  * 3. Otherwise the canonical ADR 0001 environment-only or `config.json`-only
  *    Credential Source applies.
+ *
+ * Relative `apiKeyFile` and `configFile` paths resolve from `directory` (the
+ * OpenCode project location) when it is set, otherwise from the process cwd.
  *
  * @param {{
  *   options?: Record<string, unknown>,
  *   env?: Record<string, string | undefined>,
  *   platform?: string,
+ *   directory?: string,
  *   readFile?: (path: string, encoding: "utf8") => Promise<string>,
  * }} [input]
  * @returns {Promise<{ source: "options" | "env" | "config", url: URL, key: string }>}
@@ -173,6 +190,7 @@ export async function resolvePluginCredentials(input = {}) {
   const options = asObject(input.options);
   const env = input.env ?? process.env;
   const platform = input.platform ?? process.platform;
+  const directory = trimmed(input.directory);
   const readFile = input.readFile ?? readFilePromise;
 
   const optionUrl = trimmed(options.url);
@@ -186,7 +204,7 @@ export async function resolvePluginCredentials(input = {}) {
         "The OpenCode plugin option \"url\" must be an HTTP or HTTPS base URL with no userinfo, query, or fragment.",
       );
     }
-    const key = await readOptionsKey(options, { env, platform, readFile });
+    const key = await readOptionsKey(options, { env, platform, readFile, directory });
     if (key === null) {
       throw new CredentialError(
         "options-incomplete",
@@ -198,9 +216,10 @@ export async function resolvePluginCredentials(input = {}) {
   }
 
   const configFile = trimmed(options.configFile);
-  if (configFile !== null && !hasAnyOrreryEnv(env)) {
+  if (configFile !== null && !usesEnvCredentialSource(env)) {
+    const configPath = optionPath(configFile, env, platform, directory) ?? configFile;
     return resolveCredentials({
-      env: { ...env, ORRERY_CONFIG_FILE: configFile },
+      env: { ...env, ORRERY_CONFIG_FILE: configPath },
       platform,
       readFile,
     });
@@ -277,29 +296,38 @@ export function buildWaitTool(options) {
   } = options ?? {};
 
   const execute = async (input, context = {}) => {
-    const client = createMcpClient({ resolveCredentialsImpl, fetchImpl });
-    const signal = combineSignals(context?.signal, unloadSignal);
-    const progress = context?.progress;
-    const onProgress = typeof progress === "function"
-      ? (update) => {
-        try {
-          const pending = progress.call(context, update);
-          if (pending !== null && typeof pending === "object" && typeof pending.catch === "function") {
-            pending.catch(() => {});
+    try {
+      const client = createMcpClient({ resolveCredentialsImpl, fetchImpl });
+      const signal = combineSignals(context?.signal, unloadSignal);
+      const progress = context?.progress;
+      const onProgress = typeof progress === "function"
+        ? (update) => {
+          try {
+            const pending = progress.call(context, update);
+            if (pending !== null && typeof pending === "object" && typeof pending.catch === "function") {
+              pending.catch(() => {});
+            }
+          } catch {
+            // A host progress callback must never break the wait.
           }
-        } catch {
-          // A host progress callback must never break the wait.
         }
-      }
-      : undefined;
+        : undefined;
 
-    const result = await waitForInput(input ?? {}, {
-      ...waitOptions,
-      callTool: client.callTool,
-      signal,
-      onProgress,
-    });
-    return { content: result.content };
+      const result = await waitForInput(input ?? {}, {
+        ...waitOptions,
+        callTool: client.callTool,
+        signal,
+        onProgress,
+      });
+      return { content: result.content };
+    } catch (error) {
+      // Cancellation is not an Orrery failure and must stay an AbortError.
+      if (error?.name === "AbortError") throw error;
+      const message = error instanceof OrreryMcpError || error instanceof CredentialError
+        ? redact(error.message)
+        : "Orrery wait failed.";
+      throw new OrreryMcpError(message);
+    }
   };
 
   return {
@@ -328,48 +356,26 @@ export function buildEventReport(type, sessionID, metadata, options = {}) {
   const parentID = trimmed(meta.parentID);
   const model = trimmed(meta.model);
   const agent = trimmed(meta.agent);
-  const base = {
+  const isChild = parentID !== null;
+  const report = {
     schema: SCHEMA,
     event: null,
-    runKey: { harness: HARNESS, nativeSessionId: sessionID },
+    runKey: { harness: HARNESS, nativeSessionId: isChild ? parentID : sessionID },
     model,
     harnessVersion: trimmed(options.harnessVersion),
     at: options.at ?? new Date().toISOString(),
+    ...(isChild ? { agentId: sessionID, agentType: agent } : {}),
   };
 
   if (type === "session.execution.started") {
-    if (parentID === null) return { ...base, event: "run_started" };
-    return {
-      ...base,
-      event: "child_started",
-      runKey: { harness: HARNESS, nativeSessionId: parentID },
-      agentId: sessionID,
-      agentType: agent,
-    };
+    return { ...report, event: isChild ? "child_started" : "run_started" };
   }
-
   if (TERMINAL_EVENT_TYPES.has(type)) {
-    if (parentID === null) return { ...base, event: "run_ended" };
-    return {
-      ...base,
-      event: "child_ended",
-      runKey: { harness: HARNESS, nativeSessionId: parentID },
-      agentId: sessionID,
-      agentType: agent,
-    };
+    return { ...report, event: isChild ? "child_ended" : "run_ended" };
   }
-
   if (type === "session.step.started" || type === "session.tool.called") {
-    if (parentID === null) return { ...base, event: "run_heartbeat" };
-    return {
-      ...base,
-      event: "run_heartbeat",
-      runKey: { harness: HARNESS, nativeSessionId: parentID },
-      agentId: sessionID,
-      agentType: agent,
-    };
+    return { ...report, event: "run_heartbeat" };
   }
-
   return null;
 }
 
@@ -425,7 +431,8 @@ export function createOrreryPlugin(overrides = {}) {
       const options = asObject(context.options);
       const unload = new AbortController();
       const harnessVersion = trimmed(context?.app?.version);
-      const ctxLocation = asObject(context.location).directory ? context.location : null;
+      const ctxLocation = locationKey(context.location);
+      const directory = trimmed(context?.location?.directory);
       const sessions = new Map();
       const hydrating = new Map();
 
@@ -448,24 +455,26 @@ export function createOrreryPlugin(overrides = {}) {
         options,
         env,
         platform,
+        directory,
         readFile,
       });
 
       const hydrateSession = async (sessionID) => {
-        if (sessions.has(sessionID)) return sessions.get(sessionID);
+        const existing = sessions.get(sessionID);
+        if (existing?.hydrated === true) return existing;
         if (hydrating.has(sessionID)) return hydrating.get(sessionID);
         const get = context?.session?.get;
-        if (typeof get !== "function") return null;
+        if (typeof get !== "function") return existing ?? null;
         const pending = (async () => {
           try {
             const info = await get.call(context.session, { sessionID });
-            if (info === null || typeof info !== "object") return null;
-            const metadata = sessionMetadata(info);
+            if (info === null || typeof info !== "object") return existing ?? null;
+            const metadata = mergeMetadata(existing, sessionMetadata(info), true);
             sessions.set(sessionID, metadata);
             return metadata;
           } catch {
             // A missing session is a clean cache miss, never a plugin failure.
-            return null;
+            return existing ?? null;
           } finally {
             hydrating.delete(sessionID);
           }
@@ -476,13 +485,16 @@ export function createOrreryPlugin(overrides = {}) {
 
       const matchesThisLocation = (location) => {
         if (ctxLocation === null) return true;
-        return sameLocation(location, ctxLocation);
+        const key = locationKey(location);
+        return key !== null && key === ctxLocation;
       };
 
       const emit = async (report) => {
         if (report === null || unload.signal.aborted) return;
         try {
           await deliverReport(report, {
+            env,
+            platform,
             resolveCredentialsImpl,
             fetchImpl,
             signal: unload.signal,
@@ -499,7 +511,7 @@ export function createOrreryPlugin(overrides = {}) {
         if (type === null || sessionID === null) return;
 
         if (type === "session.created") {
-          sessions.set(sessionID, sessionMetadata(event));
+          sessions.set(sessionID, mergeMetadata(sessions.get(sessionID), sessionMetadata(event), true));
           return;
         }
         if (type === "session.deleted") {
@@ -507,8 +519,7 @@ export function createOrreryPlugin(overrides = {}) {
           return;
         }
         if (type === "session.agent.selected" || type === "session.model.selected") {
-          const current = sessions.get(sessionID) ?? await hydrateSession(sessionID) ?? {};
-          const next = { ...current };
+          const next = { ...(sessions.get(sessionID) ?? EMPTY_METADATA) };
           if (type === "session.agent.selected") {
             const agent = trimmed(event.agent);
             if (agent !== null) next.agent = agent;
@@ -522,9 +533,13 @@ export function createOrreryPlugin(overrides = {}) {
         if (!REPORT_EVENT_TYPES.has(type)) return;
 
         let metadata = sessions.get(sessionID);
-        if (metadata === undefined) metadata = await hydrateSession(sessionID);
-        const location = event.location ?? metadata?.location;
-        if (ctxLocation !== null && !matchesThisLocation(location)) return;
+        if (metadata === undefined || metadata.hydrated !== true) {
+          // A selection event may create a partial entry before session.created;
+          // never let that entry suppress the authoritative hydration.
+          metadata = await hydrateSession(sessionID) ?? metadata;
+        }
+        const location = locationKey(event.location) !== null ? event.location : metadata?.location;
+        if (!matchesThisLocation(location)) return;
 
         let effective = metadata ?? EMPTY_METADATA;
         if (type === "session.step.started") {
@@ -544,7 +559,11 @@ export function createOrreryPlugin(overrides = {}) {
         });
         await emit(report);
 
-        if (TERMINAL_EVENT_TYPES.has(type)) deleteSessionTree(sessions, sessionID);
+        // Keep the root cache for later turns, and keep a parent cached when a
+        // child finishes first. Only the terminal child's own entry is dropped.
+        if (TERMINAL_EVENT_TYPES.has(type) && trimmed(effective.parentID) !== null) {
+          sessions.delete(sessionID);
+        }
       };
 
       const consume = async () => {
@@ -624,10 +643,7 @@ export function createOrreryPlugin(overrides = {}) {
 }
 
 function hostDefine(pluginSdk, plugin) {
-  const define = pluginSdk?.Plugin?.define
-    ?? pluginSdk?.define
-    ?? pluginSdk?.default?.Plugin?.define
-    ?? pluginSdk?.default?.define;
+  const define = pluginSdk?.Plugin?.define;
   return typeof define === "function" ? define(plugin) : plugin;
 }
 

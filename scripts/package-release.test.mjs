@@ -33,11 +33,19 @@ const BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
-const IN_PROCESS_INTEGRATIONS = ["opencode"];
+const IN_PROCESS_INTEGRATIONS = {
+  opencode: {
+    name: "@forge-orbit/opencode-orrery",
+    type: "module",
+    entry: "src/index.mjs",
+    types: "src/index.d.ts",
+    peerDependencies: { "@opencode/plugin": "*" },
+  },
+};
 const ALL_INTEGRATIONS = [
   ...BRIDGE_INTEGRATIONS,
   "devin-cloud",
-  ...IN_PROCESS_INTEGRATIONS,
+  ...Object.keys(IN_PROCESS_INTEGRATIONS),
 ].toSorted();
 const MANIFEST_FILES = {
   antigravity: "plugin.json",
@@ -406,7 +414,7 @@ test("release packaging stages, archives, and runs every Integration outside the
   await t.test("stages all eight Integrations and writes matching checksums", async () => {
     assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
     assert.deepEqual(release.bridges, BRIDGE_INTEGRATIONS);
-    assert.deepEqual(release.inProcess, IN_PROCESS_INTEGRATIONS);
+    assert.deepEqual(release.inProcess, Object.keys(IN_PROCESS_INTEGRATIONS).toSorted());
     assert.equal(release.version, repoVersion);
 
     const sums = parseChecksums(await readFile(join(outDir, "SHA256SUMS"), "utf8"));
@@ -517,18 +525,18 @@ test("release packaging stages, archives, and runs every Integration outside the
       assert.ok(readme.trim().length > 0, `${id} staged README.md is empty`);
     }
 
-    for (const id of IN_PROCESS_INTEGRATIONS) {
+    for (const [id, integration] of Object.entries(IN_PROCESS_INTEGRATIONS)) {
       const bundleDir = join(outDir, "bundles", id);
       const manifest = JSON.parse(await readFile(join(bundleDir, "package.json"), "utf8"));
-      assert.equal(manifest.name, "@forge-orbit/opencode-orrery", `${id} package name`);
+      assert.equal(manifest.name, integration.name, `${id} package name`);
       assert.equal(manifest.version, repoVersion, `${id} package version`);
-      assert.equal(manifest.type, "module");
-      assert.deepEqual(manifest.peerDependencies, { "@opencode/plugin": "*" });
+      assert.equal(manifest.type, integration.type);
+      assert.deepEqual(manifest.peerDependencies, integration.peerDependencies);
       assert.equal(Object.hasOwn(manifest, "dependencies"), false);
 
       for (const asset of [
-        "src/index.mjs",
-        "src/index.d.ts",
+        integration.entry,
+        integration.types,
         ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
         "README.md",
       ]) {
