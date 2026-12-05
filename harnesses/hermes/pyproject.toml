@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orrery-hermes"
+version = "0.1.2"
+description = "Orrery integration for Hermes Agent: lifecycle reporting and the native orrery_wait_for_input tool."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Forge Orbit" }]
+keywords = ["hermes", "hermes-agent", "orrery", "mcp"]
+dependencies = []
+
+[project.entry-points."hermes_agent.plugins"]
+orrery = "orrery_hermes:register"
+
+[tool.setuptools]
+packages = ["orrery_hermes"]
+
+[tool.setuptools.package-dir]
+orrery_hermes = "."

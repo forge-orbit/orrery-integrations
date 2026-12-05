@@ -2,7 +2,7 @@
 
 Installable bundles that connect AI coding harnesses to [Orrery](https://github.com/forge-orbit/orrery) — self-hosted project management for teams of humans and AI agents.
 
-Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy. Wave 2 **In-Process Integrations** (`Pi`, `OpenCode V2`) load directly inside the Harness's native SDK runtime, registering remote Streamable HTTP `/mcp` and a native `orrery_wait_for_input` tool with zero external runtime dependencies.
+Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy. Wave 2 and Wave 3 **In-Process Integrations** (`Pi`, `OpenCode V2`, `Hermes`) load directly inside the Harness's native runtime, registering remote Streamable HTTP `/mcp` and a native `orrery_wait_for_input` tool with zero external runtime dependencies.
 
 ## Supported Harnesses
 
@@ -17,29 +17,32 @@ Every **Bridge Integration** translates a **Harness**'s native lifecycle events 
 | **Devin Cloud** | Cloud MCP Integration | Ready | Devin Customize remote MCP + skill | [`harnesses/devin-cloud/`](harnesses/devin-cloud/) |
 | **Pi** | In-Process Integration | Ready | npm (`@forge-orbit/pi-orrery`) / `pi install` | [`harnesses/pi/`](harnesses/pi/) |
 | **OpenCode (V2)** | In-Process Integration | Ready | npm (`@forge-orbit/opencode-orrery`) / `opencode plugin add` | [`harnesses/opencode/`](harnesses/opencode/) |
-| **Hermes** | In-Process Integration | Planned (Wave 3) | PyPI | _coming soon_ |
+| **Hermes Agent** | In-Process Integration | Ready | Git subdirectory install / PyPI entry point | [`harnesses/hermes/`](harnesses/hermes/) |
 
-All six Bridge Integrations and both Wave 2 In-Process Integrations require Node.js 22+ on the machine running the Harness and have zero external runtime npm dependencies (Pi and OpenCode consume host-provided `peerDependencies`). Devin Cloud is a remote `/mcp` connection and installs nothing locally.
+All six Bridge Integrations and the Pi/OpenCode In-Process Integrations require Node.js 22+ on the machine running the Harness and have zero external runtime npm dependencies (Pi and OpenCode consume host-provided `peerDependencies`). Hermes requires Python 3.10+ and uses only the standard library. Devin Cloud is a remote `/mcp` connection and installs nothing locally.
 
 ## Credentials & Prerequisites
 
 1. Create an agent identity in your Orrery instance and issue a workspace-scoped API key.
 2. Provide a **Credential Source**. Every Integration resolves connection details from exactly one source: the process environment or a local Orrery config file. Values from the two are **never mixed**.
 
-### Environment-variable Credential Source
+### Local `config.json` Credential Source (Recommended)
 
-Set the server URL and key in the environment the Harness inherits:
+Create one config file and one restricted key file for all local CLI and GUI Harnesses. This is the recommended default because it avoids putting a raw secret in shell profiles, shell history, or per-tool environment settings, and it works for desktop apps that never inherit your shell profile.
 
 ```sh
-export ORRERY_URL="https://orrery.example.com"
-export ORRERY_API_KEY="orr_ak_..."
-# or point to a local secret file:
-# export ORRERY_API_KEY_FILE="$HOME/.config/orrery/agent.key"
+mkdir -p ~/.config/orrery
+umask 077
+printf '%s\n' 'orr_ak_...' > ~/.config/orrery/agent.key
+chmod 600 ~/.config/orrery/agent.key
+cat > ~/.config/orrery/config.json <<'JSON'
+{
+  "version": 1,
+  "url": "https://orrery.example.com",
+  "apiKeyFile": "agent.key"
+}
+JSON
 ```
-
-If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KEY_FILE`, or `ORRERY_AGENT_KEY_FILE` is non-empty, the Integration reads from the environment only and ignores `config.json`. A partial environment (for example, only `ORRERY_URL`) is an error, never a request to borrow the missing value from disk.
-
-### Local `config.json` Credential Source
 
 When no Orrery environment variable is set, the Integration resolves exactly one config path by precedence and uses only that path:
 
@@ -50,20 +53,31 @@ When no Orrery environment variable is set, the Integration resolves exactly one
 
 A configured higher-precedence path is authoritative: when `ORRERY_CONFIG_FILE` (or `XDG_CONFIG_HOME`) is set, a missing file there is an error and the Integration does not fall through to a lower-precedence location.
 
-```json
-{
-  "version": 1,
-  "url": "https://orrery.example.com",
-  "apiKeyFile": "agent.key"
-}
-```
-
 - `version` must be `1`, and `url` must be an `http:` or `https:` base URL with no embedded user info, query, or hash. Reverse-proxy subpaths are preserved.
 - `apiKeyFile` is required. A relative path resolves against the config file's directory; a leading `~/` expands to your home directory.
 - Raw inline keys inside `config.json` are rejected. Keep the secret in a separate restricted file (`0600` where the platform supports it).
 - There is **no implicit `localhost` default**. Unconfigured lifecycle hooks are silent exit-`0` no-ops; an unconfigured MCP transport returns an actionable error.
 
-The `config.json` source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports. Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
+This source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports.
+
+### Environment-variable Credential Source (CI, overrides & Harness-native remote MCP)
+
+Use environment variables when the Credential Source must be supplied per process instead of from disk:
+
+- **CI and ephemeral containers**, where no user config file exists.
+- **Temporary overrides** to a dev/staging server or a separate agent identity without editing production `config.json`.
+- **Harness-native remote MCP configurations** that interpolate environment variables directly, such as Hermes's `mcp_servers.orrery` resolving `~/.hermes/.env` and Devin Cloud's Connect-sheet placeholders.
+
+```sh
+export ORRERY_URL="https://orrery.example.com"
+export ORRERY_API_KEY="orr_ak_..."
+# or point to a local secret file:
+# export ORRERY_API_KEY_FILE="$HOME/.config/orrery/agent.key"
+```
+
+If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KEY_FILE`, or `ORRERY_AGENT_KEY_FILE` is non-empty, the Integration reads from the environment only and ignores `config.json`. A partial environment (for example, only `ORRERY_URL`) is an error, never a request to borrow the missing value from disk. This strict non-mixing rule makes a temporary override safe: it can never accidentally combine a staging URL with the production key from `config.json`.
+
+Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
 
 ## Quick Install
 
@@ -167,6 +181,17 @@ The In-Process Integration subscribes non-blockingly to OpenCode V2's session ev
 
 See [`harnesses/opencode/README.md`](harnesses/opencode/README.md).
 
+### Hermes Agent
+
+```sh
+hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable
+hermes orrery setup
+```
+
+Hermes plugins are global/profile-scoped under `~/.hermes/plugins/` and disabled until enabled. The In-Process Integration reports lifecycle events on a bounded background queue, exposes native `orrery_wait_for_input`, and registers all session/subagent observer hooks except the fail-closed `pre_tool_call`. `hermes orrery setup` adds the secret-free `mcp_servers.orrery` Streamable HTTP block to `~/.hermes/config.yaml`; `--dry-run` previews it. Requires Python 3.10+ and no third-party packages. Validate with `hermes plugins validate ./harnesses/hermes` and `hermes plugins doctor ./harnesses/hermes`.
+
+See [`harnesses/hermes/README.md`](harnesses/hermes/README.md).
+
 ## Inbox replies
 
 When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed Integration waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the Harness can call again in the same turn. Keep the Harness running while waiting; if you exit it, resume the conversation to continue.
@@ -190,7 +215,13 @@ Requires Node.js 22+ and zero external dependencies.
 pnpm test        # or: npm test
 ```
 
-The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; In-Process Integrations receive the three modules they import). Each Integration carries a verbatim copy in its `scripts/` or `src/shared/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
+The Hermes Python In-Process Integration has its own isolated, zero-dependency suite:
+
+```sh
+python3 -m unittest discover -s harnesses/hermes/tests -p 'test_*.py' -v
+```
+
+The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; JS In-Process Integrations receive the three modules they import). Hermes ships its own standard-library Python runtime and never receives the JS copies. Each JS Integration carries a verbatim copy in its `scripts/` or `src/shared/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
 
 ```sh
 pnpm sync:shared
@@ -219,7 +250,7 @@ Verify the inbox wait and claim-lease fence across every bundled bridge:
 node .agents/skills/verify-inbox-claim/scripts/check.mjs
 ```
 
-The checker requires 432 traces per Bridge Integration and per synced `shared/inbox-wait.mjs` (including every In-Process Integration copy). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
+The checker requires 432 traces per Bridge Integration, per synced `shared/inbox-wait.mjs` (including every JS In-Process copy), and per Python `harnesses/hermes/wait_tool.py`. The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
 Run the fresh-install smoke test before releasing. It needs the Codex and Claude Code CLIs signed in, a disposable Orrery instance with a scoped agent key file, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package through its own CLI when available, drives real MCP and inbox calls across Codex, Claude Code, Antigravity, Cursor, Devin, Gemini CLI, and Devin Cloud, checks lifecycle reporting, and removes the temporary installs. You do not need the optional harness CLIs installed: a missing CLI takes a package-only path that validates its manifest and runs its packaged hook and MCP commands against the disposable server. Set `ORRERY_SMOKE_PACKAGE_ONLY=all` to force that path for every optional harness.
 

@@ -11,6 +11,8 @@ import {
   SHARED_MODULES,
   bridgeIntegrations,
   inProcessIntegrations,
+  jsInProcessIntegrations,
+  pythonInProcessIntegrations,
 } from "./sync-shared.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -35,7 +37,9 @@ const ALL_BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
-const ALL_IN_PROCESS_INTEGRATIONS = ["opencode", "pi"];
+const ALL_IN_PROCESS_INTEGRATIONS = ["hermes", "opencode", "pi"];
+const ALL_JS_IN_PROCESS_INTEGRATIONS = ["opencode", "pi"];
+const ALL_PYTHON_IN_PROCESS_INTEGRATIONS = ["hermes"];
 
 /**
  * Collect every command declared in a Bridge Integration's real hooks config,
@@ -671,9 +675,9 @@ test("every Bridge Integration bundles a byte-for-byte copy of the shared runtim
   }
 });
 
-test("every In-Process Integration bundles a byte-for-byte copy of the in-process core", async () => {
-  const ids = await inProcessIntegrations();
-  assert.deepEqual(ids, ALL_IN_PROCESS_INTEGRATIONS);
+test("every JS In-Process Integration bundles a byte-for-byte copy of the in-process core", async () => {
+  const ids = await jsInProcessIntegrations();
+  assert.deepEqual(ids, ALL_JS_IN_PROCESS_INTEGRATIONS);
   for (const name of IN_PROCESS_SHARED_MODULES) {
     const canonical = readFileSync(resolve(ROOT, "shared", name));
     for (const id of ids) {
@@ -689,6 +693,126 @@ test("every In-Process Integration bundles a byte-for-byte copy of the in-proces
       );
     }
   }
+});
+
+test("the Python In-Process Integrations are discovered and never receive JS shared copies", async () => {
+  assert.deepEqual(await pythonInProcessIntegrations(), ALL_PYTHON_IN_PROCESS_INTEGRATIONS);
+  assert.deepEqual(await inProcessIntegrations(), ALL_IN_PROCESS_INTEGRATIONS);
+  assert.deepEqual(await jsInProcessIntegrations(), ALL_JS_IN_PROCESS_INTEGRATIONS);
+  assert.ok(
+    !existsSync(resolve(ROOT, "harnesses", "hermes", "src")),
+    "sync:shared must leave the Python In-Process Integration untouched",
+  );
+});
+
+test("Hermes ships a complete zero-dependency Python In-Process Integration", async () => {
+  const source = "harnesses/hermes";
+  const { version } = readJson("package.json");
+
+  for (const file of [
+    "plugin.yaml",
+    "pyproject.toml",
+    "__init__.py",
+    "credentials.py",
+    "hooks.py",
+    "wait_tool.py",
+    "setup_cli.py",
+    "version.py",
+    "README.md",
+    "tests/test_hermes.py",
+  ]) {
+    assert.ok(existsSync(resolve(ROOT, source, file)), `${source}/${file} is missing`);
+  }
+
+  const manifest = readText(`${source}/plugin.yaml`);
+  assert.match(manifest, /^name: orrery$/m);
+  assert.match(manifest, new RegExp(`^version: ${version.replaceAll(".", "\\.")}$`, "m"),
+    "the Hermes Integration version must match the repository version");
+  assert.match(manifest, /^license: MIT$/m);
+  assert.match(manifest, /^provides_tools:\n  - orrery_wait_for_input$/m);
+  const hooksSection = manifest.slice(manifest.indexOf("provides_hooks:"));
+  const declaredHooks = [...hooksSection.matchAll(/^  - ([a-z_]+)$/gm)].map((match) => match[1]);
+  assert.deepEqual(declaredHooks, [
+    "on_session_open",
+    "on_session_start",
+    "pre_llm_call",
+    "post_tool_call",
+    "on_session_end",
+    "on_session_finalize",
+    "agent_loop_stopped",
+    "subagent_start",
+    "subagent_stop",
+  ]);
+  assert.ok(!manifest.includes("pre_tool_call"),
+    "Hermes fails pre_tool_call closed; the Integration must never register it");
+  assert.ok(!/^requires_env:/m.test(manifest),
+    "a hard requires_env gate would block the config.json Credential Source");
+
+  const pyproject = readText(`${source}/pyproject.toml`);
+  assert.match(pyproject, /^name = "orrery-hermes"$/m);
+  assert.match(pyproject, new RegExp(`^version = "${version.replaceAll(".", "\\.")}"$`, "m"));
+  assert.match(pyproject, /^requires-python = ">=3\.10"$/m);
+  assert.match(pyproject, /^dependencies = \[\]$/m,
+    "the Python Integration must stay standard-library only");
+  assert.match(pyproject, /^\[project\.entry-points\."hermes_agent\.plugins"\]$/m);
+  assert.match(pyproject, /^orrery = "orrery_hermes:register"$/m);
+
+  const versionModule = readText(`${source}/version.py`);
+  assert.match(versionModule, new RegExp(`^__version__ = "${version.replaceAll(".", "\\.")}"$`, "m"));
+  for (const file of ["__init__.py", "setup_cli.py"]) {
+    assert.ok(!readText(`${source}/${file}`).includes(version),
+      `${source}/${file} must import version.py instead of duplicating the version`);
+  }
+
+  for (const file of [
+    "__init__.py", "hooks.py", "wait_tool.py", "credentials.py", "setup_cli.py", "version.py",
+  ]) {
+    const text = readText(`${source}/${file}`);
+    for (const match of text.matchAll(/^(?:from|import)\s+([A-Za-z_][\w.]*)/gm)) {
+      const root = match[1].split(".")[0];
+      assert.ok(
+        [
+          "argparse", "collections", "datetime", "dataclasses", "importlib", "json", "os",
+          "pathlib", "platform", "queue", "re", "sys", "threading", "time", "typing",
+          "urllib", "__future__",
+        ].includes(root),
+        `${source}/${file} imports a non-stdlib module ${match[1]}`,
+      );
+    }
+    assert.ok(!text.includes("../../"), `${source}/${file} must not import the monorepo`);
+  }
+
+  const hooks = readText(`${source}/hooks.py`);
+  assert.match(hooks, /^HARNESS = "hermes"$/m);
+  assert.match(hooks, /^HOOK_SCHEMA = "orrery\.run\.hook\.v1"$/m);
+  assert.ok(!hooks.includes('"pre_tool_call"'),
+    "the hook implementation must not register pre_tool_call");
+  assert.match(hooks, /def pre_llm_call\([^)]*\)[^:]*:\n(?:.|\n)*?return None/,
+    "pre_llm_call must always return None");
+  assert.match(hooks, /reporter\.flush\(\)/,
+    "on_session_finalize must flush the bounded queue");
+
+  const waitTool = readText(`${source}/wait_tool.py`);
+  assert.match(waitTool, /WAIT_TOOL_SCHEMA/);
+  assert.match(waitTool, /def handle_wait_tool\(args: object, \*\*kwargs: object\) -> str/);
+  assert.match(waitTool, /"renew_claim",\s*\{"issueId": ids\["issueId"\], "sessionId": ids\["sessionId"\]\}/s,
+    "renewal must fence with the original work-session ID");
+  assert.match(waitTool, /NoRedirectHandler/);
+  assert.match(waitTool, /text\/event-stream/);
+  assert.match(waitTool, /"Authorization": f"Bearer \{credentials\.key\}"/);
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /hermes plugins install forge-orbit\/orrery-integrations\/harnesses\/hermes --enable/);
+  assert.match(readme, /hermes plugins validate \.\/harnesses\/hermes/);
+  assert.match(readme, /hermes plugins doctor \.\/harnesses\/hermes/);
+  assert.match(readme, /~\/\.hermes\/plugins\//);
+  assert.match(readme, /hermes orrery setup/);
+  assert.match(readme, /mcp_servers\.orrery/);
+  assert.match(readme, /ADR 0001/);
+  assert.match(readme, /~\/\.hermes\/\.env/);
+  assert.match(readme, /config\.json/);
+  assert.match(readme, /bounded queue/);
+  assert.match(readme, /never registers `pre_tool_call`/);
 });
 
 test("the Pi In-Process Integration ships a valid zero-dependency Pi package", async () => {

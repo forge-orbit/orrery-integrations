@@ -7,9 +7,10 @@
 // an external `tar` or `zip` binary.
 //
 // Before staging it refuses to run while any Bridge Integration's bundled copy
-// of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any
+// of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any JS
 // In-Process Integration's `src/shared/` copy has drifted from the canonical
-// `shared/` modules (ADR 0002 and ADR 0004).
+// `shared/` modules (ADR 0002 and ADR 0004). Python In-Process Integrations
+// (Hermes) keep their own stdlib runtime and ship without JS shared copies.
 //
 // Usage: `node scripts/package-release.mjs [--out <dir>]`
 import { createHash } from "node:crypto";
@@ -24,6 +25,8 @@ import {
   inProcessIntegrations,
   isBridgeIntegration,
   isInProcessIntegration,
+  jsInProcessIntegrations,
+  pythonInProcessIntegrations,
 } from "./sync-shared.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -34,11 +37,20 @@ export const INTEGRATION_KINDS = Object.freeze(["bridge", "cloud", "in-process"]
 
 /** Files and directories that never belong in a standalone bundle. */
 const EXCLUDED_FILE_NAMES = new Set([".DS_Store"]);
-const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "dist", "node_modules", "coverage"]);
+const EXCLUDED_DIRECTORY_NAMES = new Set([
+  ".git",
+  ".pytest_cache",
+  "__pycache__",
+  "dist",
+  "node_modules",
+  "coverage",
+  "tests",
+]);
 const MARKDOWN_LINK = /\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+["'][^)]*["'])?\s*\)/g;
 const MARKDOWN_REFERENCE = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
 const QUOTED_RELATIVE = /["'](\.{1,2}\/[^"'\n]*)["']/g;
-const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs", ".ts"]);
+const PYTHON_RELATIVE_IMPORT = /^[ \t]*from[ \t]+(\.+)[A-Za-z0-9_.]*[ \t]+import\b/gm;
+const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs", ".py", ".ts"]);
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
 
 /** Every Integration directory under `harnesses/`, sorted by ID. */
@@ -56,7 +68,7 @@ export async function discoverBridgeIntegrations({ root = ROOT } = {}) {
   return bridgeIntegrations(join(root, "harnesses"));
 }
 
-/** Every In-Process Integration: a `package.json` + `src/` package with no bridge entrypoint. */
+/** Every In-Process Integration: a JS package or a Python `plugin.yaml` package. */
 export async function discoverInProcessIntegrations({ root = ROOT } = {}) {
   return inProcessIntegrations(join(root, "harnesses"));
 }
@@ -111,7 +123,9 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
   }
 
   const bridges = await discoverBridgeIntegrations({ root });
-  const inProcess = await discoverInProcessIntegrations({ root });
+  const jsInProcess = await jsInProcessIntegrations(join(root, "harnesses"));
+  const pythonInProcess = await pythonInProcessIntegrations(join(root, "harnesses"));
+  const inProcess = [...new Set([...jsInProcess, ...pythonInProcess])].toSorted();
   if (bridges.length === 0 && inProcess.length === 0) {
     throw new Error("No Bridge or In-Process Integrations found under harnesses/.");
   }
@@ -120,7 +134,7 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
       root, id, directory: "scripts", modules: SHARED_MODULES, canonical,
     });
   }
-  for (const id of inProcess) {
+  for (const id of jsInProcess) {
     await assertModulesMatch({
       root,
       id,
@@ -132,6 +146,8 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
   return {
     bridges,
     inProcess,
+    jsInProcess,
+    pythonInProcess,
     modules: [...SHARED_MODULES],
     inProcessModules: [...IN_PROCESS_SHARED_MODULES],
   };
@@ -151,6 +167,8 @@ async function listBundleFiles(directory, base = directory) {
     }
     if (!entry.isFile()) continue;
     if (entry.name.endsWith(".test.mjs")) continue;
+    if (entry.name.endsWith(".pyc")) continue;
+    if (/^test_.*\.py$/.test(entry.name)) continue;
     files.push({
       absolute,
       relativePath: relative(base, absolute).split(sep).join("/"),
@@ -194,6 +212,17 @@ function assertBundleContainment(text, relativePath, displayPath = relativePath)
       `Staged file ${displayPath} links outside its bundle (${reference}); `
         + "a standalone bundle must not escape its own directory.",
     );
+  }
+  if (posix.extname(relativePath).toLowerCase() === ".py") {
+    const directory = posix.dirname(relativePath.split(sep).join("/"));
+    const depth = directory === "." ? 0 : directory.split("/").length;
+    for (const match of text.matchAll(PYTHON_RELATIVE_IMPORT)) {
+      if (match[1].length - 1 <= depth) continue;
+      throw new Error(
+        `Staged file ${displayPath} imports outside its bundle (${match[0].trim()}); `
+          + "a standalone bundle must not escape its own directory.",
+      );
+    }
   }
 }
 

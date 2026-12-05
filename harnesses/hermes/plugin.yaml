@@ -1,0 +1,16 @@
+name: orrery
+version: 0.1.2
+description: Report Hermes lifecycle runs to Orrery and wait for inbox answers from the native orrery_wait_for_input tool.
+license: MIT
+provides_tools:
+  - orrery_wait_for_input
+provides_hooks:
+  - on_session_open
+  - on_session_start
+  - pre_llm_call
+  - post_tool_call
+  - on_session_end
+  - on_session_finalize
+  - agent_loop_stopped
+  - subagent_start
+  - subagent_stop
