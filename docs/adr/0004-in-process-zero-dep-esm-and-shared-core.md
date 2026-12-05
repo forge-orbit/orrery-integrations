@@ -41,3 +41,7 @@ Wave 3 adds the Hermes Agent Integration (`harnesses/hermes/`), which loads in-p
 - **CI.** Hermes tests run in an isolated Python job (`python3 -m unittest`) alongside the zero-dependency Node 22 job, matching the isolated In-Process CI split in ADR 0003. Zero-dependency here means the Python standard library only, with no pip install step.
 
 Python In-Process Integrations do not receive `in-process-adapter.mjs` behavior by accident: their adapter must import the plugin directory as a package, use the same loopback trace fixture, and keep the same lease-fence semantics.
+
+## Wave 4 extension: installer CLI
+
+The publishable installer in `packages/installer/` (`@forge-orbit/orrery-integrations`) reuses the same in-process core. `scripts/sync-shared.mjs` copies `credentials.mjs`, `inbox-wait.mjs`, and `hook-runtime.mjs` verbatim into `packages/installer/src/shared/`, and both the test suite and `scripts/package-release.mjs` enforce byte-for-byte parity with `shared/` before packaging. The installer's only runtime dependency is `@clack/prompts`, loaded lazily for a real TTY; its credential writer, `/mcp` verifier, and adapters remain Node 22 built-ins plus the synced core.

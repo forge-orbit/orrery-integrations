@@ -4,23 +4,10 @@
 // `./shared/inbox-wait.mjs` so it negotiates exactly the same protocol and
 // refuses redirects exactly like every installed Integration. Diagnostics are
 // actionable and redacted; a raw key is never returned or printed.
-import { readFileSync } from "node:fs";
 import { createMcpClient, OrreryMcpError } from "./shared/inbox-wait.mjs";
 import { parseBaseUrl, trimmed } from "./shared/credentials.mjs";
 import { redact } from "./shared/hook-runtime.mjs";
-
-function packageVersion() {
-  try {
-    const manifest = JSON.parse(
-      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    );
-    return typeof manifest.version === "string" ? manifest.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-
-const VERSION = packageVersion();
+import { PACKAGE_VERSION } from "./version.mjs";
 
 function actionableMessage(error, url) {
   const raw = [error?.message, error?.cause?.message]
@@ -68,7 +55,7 @@ export async function verifyMcpConnectivity({
   credentials,
   fetchImpl = fetch,
   timeoutMs = 8000,
-  clientVersion = VERSION,
+  clientVersion = PACKAGE_VERSION,
 } = {}) {
   const rawUrl = credentials?.url instanceof URL ? credentials.url.href : credentials?.url;
   const url = parseBaseUrl(rawUrl);

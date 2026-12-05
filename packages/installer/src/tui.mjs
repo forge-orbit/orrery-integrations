@@ -6,9 +6,15 @@
 // fallback. Tests inject a small normalized UI object, so no prompt library is
 // ever required at test time.
 import { createInterface } from "node:readline/promises";
-import { CREDENTIAL_ENV_VARS, parseBaseUrl, resolveCredentials, trimmed } from "./shared/credentials.mjs";
-import { inspectExistingCredentials, writeConfigCredentials } from "./credentials-store.mjs";
-import { detectAllHarnesses, getHarness } from "./harnesses.mjs";
+import { parseBaseUrl, resolveCredentials, trimmed } from "./shared/credentials.mjs";
+import { redact } from "./shared/hook-runtime.mjs";
+import {
+  diskCredentialEnvironment,
+  inspectExistingCredentials,
+  writeConfigCredentials,
+} from "./credentials-store.mjs";
+import { hasKeySource, readKeyFile, readKeyInput } from "./credential-flags.mjs";
+import { detectAllHarnesses, getHarness, installHarnesses } from "./harnesses.mjs";
 import { verifyMcpConnectivity } from "./verify-mcp.mjs";
 
 /** Sentinel returned by the readline fallback when the user cancels. */
@@ -55,9 +61,71 @@ function createClackUi(clack) {
   };
 }
 
+/**
+ * Read one masked line from a raw TTY. Returns CANCEL on Ctrl+C, Ctrl+D with
+ * no input, or a stream error. The caller pauses readline first so its own data
+ * listener cannot echo the characters.
+ */
+function readMaskedLine({ input, output, prompt }) {
+  output.write(prompt);
+  return new Promise((resolve) => {
+    let value = "";
+    const wasRaw = input.isRaw === true;
+    const cleanup = () => {
+      input.off("data", onData);
+      input.off("error", onError);
+      input.setRawMode(wasRaw);
+      input.pause();
+      output.write("\n");
+    };
+    const finish = (result) => {
+      cleanup();
+      resolve(result);
+    };
+    const onError = () => finish(CANCEL);
+    const onData = (chunk) => {
+      for (const character of String(chunk)) {
+        if (character === "\u0003") {
+          finish(CANCEL);
+          return;
+        }
+        if (character === "\u0004") {
+          finish(value === "" ? CANCEL : value);
+          return;
+        }
+        if (character === "\r" || character === "\n") {
+          finish(value);
+          return;
+        }
+        if (character === "\u007f" || character === "\b") {
+          if (value !== "") {
+            value = value.slice(0, -1);
+            output.write("\b \b");
+          }
+          continue;
+        }
+        if (character >= " ") {
+          value += character;
+          output.write("*");
+        }
+      }
+    };
+    input.setRawMode(true);
+    input.setEncoding("utf8");
+    input.resume();
+    input.on("data", onData);
+    input.on("error", onError);
+  });
+}
+
 function createReadlineUi({ input, output }) {
   const readline = createInterface({ input, output });
   const write = (message) => output.write(`${message}\n`);
+  let inputClosed = false;
+  readline.on("close", () => {
+    inputClosed = true;
+  });
+  readline.on("SIGINT", () => readline.close());
   return {
     intro: (message) => write(message),
     outro: (message) => write(message),
@@ -99,12 +167,33 @@ function createReadlineUi({ input, output }) {
       }
     },
     async password({ message, validate }) {
-      write("Note: the readline fallback cannot hide typed input.");
       for (;;) {
-        const value = (await readline.question(`${message}: `)).trim();
-        const error = validate?.(value);
-        if (!error) return value;
-        write(error);
+        if (input.isTTY && typeof input.setRawMode === "function") {
+          readline.pause();
+          const value = await readMaskedLine({
+            input,
+            output,
+            prompt: `${message}: `,
+          });
+          readline.resume();
+          if (value === CANCEL) return CANCEL;
+          const text = value.trim();
+          const error = validate?.(text);
+          if (!error) return text;
+          write(error);
+          continue;
+        }
+        try {
+          if (inputClosed) return CANCEL;
+          const value = (await readline.question(`${message}: `)).trim();
+          if (inputClosed) return CANCEL;
+          const error = validate?.(value);
+          if (!error) return value;
+          write(error);
+        } catch (error) {
+          if (error?.name === "AbortError" || error?.code === "ABORT_ERR") return CANCEL;
+          throw error;
+        }
       }
     },
     async confirm({ message, initialValue = true }) {
@@ -173,10 +262,10 @@ function cancelled(ui, reason) {
 }
 
 async function diskCredentials(configPath, env, platform) {
-  const diskEnv = { ...env };
-  for (const name of CREDENTIAL_ENV_VARS) delete diskEnv[name];
-  diskEnv.ORRERY_CONFIG_FILE = configPath;
-  return resolveCredentials({ env: diskEnv, platform });
+  return resolveCredentials({
+    env: diskCredentialEnvironment(configPath, env),
+    platform,
+  });
 }
 
 function validateUrl(value) {
@@ -262,69 +351,84 @@ export async function runInteractiveInstaller({
 
     let credentials = null;
     let credentialWrite = null;
-    const canReuse = status.config.exists && status.config.valid && status.config.keyReadable;
+    let pendingWrite = null;
+    let credentialSource = null;
+    const suppliedUrl = options.url ?? null;
+    const suppliedKey = hasKeySource(options);
 
-    if (canReuse && !status.envActive) {
-      const reuse = await activeUi.confirm({
-        message: `Reuse the existing Orrery credentials in ${status.config.path}?`,
-        initialValue: true,
-      });
-      if (activeUi.isCancel(reuse)) return cancelled(activeUi, "Installation cancelled.");
-      if (reuse) {
-        try {
-          credentials = await diskCredentials(status.config.path, env, platform);
-        } catch (error) {
-          activeUi.log.error(error?.message ?? "Could not read the existing Orrery credentials.");
-          return cancelled(activeUi, "Installation cancelled.");
+    if (suppliedUrl === null && suppliedKey === false) {
+      const canReuse = status.config.exists && status.config.valid && status.config.keyReadable;
+      if (status.envActive) {
+        const useEnvironment = await activeUi.confirm({
+          message: "Active ORRERY_* environment variables override config.json. Use them for this session?",
+          initialValue: false,
+        });
+        if (activeUi.isCancel(useEnvironment)) return cancelled(activeUi, "Installation cancelled.");
+        if (useEnvironment) {
+          try {
+            credentials = await resolveCredentials({ env, platform });
+            credentialSource = "env";
+          } catch (error) {
+            activeUi.log.error(redact(error?.message ?? "The environment Credential Source is incomplete."));
+            return cancelled(activeUi, "Installation cancelled.");
+          }
         }
-      }
-    }
-
-    if (credentials === null && status.envActive) {
-      const useEnvironment = await activeUi.confirm({
-        message: "Active ORRERY_* environment variables override config.json. Use them for this session?",
-        initialValue: false,
-      });
-      if (activeUi.isCancel(useEnvironment)) return cancelled(activeUi, "Installation cancelled.");
-      if (useEnvironment) {
-        try {
-          credentials = await resolveCredentials({ env, platform });
-        } catch (error) {
-          activeUi.log.error(error?.message ?? "The environment Credential Source is incomplete.");
-          return cancelled(activeUi, "Installation cancelled.");
+      } else if (canReuse) {
+        const reuse = await activeUi.confirm({
+          message: `Reuse the existing Orrery credentials in ${status.config.path}?`,
+          initialValue: true,
+        });
+        if (activeUi.isCancel(reuse)) return cancelled(activeUi, "Installation cancelled.");
+        if (reuse) {
+          try {
+            credentials = await diskCredentials(status.config.path, env, platform);
+            credentialSource = "config";
+          } catch (error) {
+            activeUi.log.error(redact(error?.message ?? "Could not read the existing Orrery credentials."));
+            return cancelled(activeUi, "Installation cancelled.");
+          }
         }
       }
     }
 
     if (credentials === null) {
-      const url = await activeUi.text({
-        message: "Orrery server URL",
-        placeholder: "https://orrery.example.com",
-        initialValue: status.config.url ?? trimmed(env.ORRERY_URL) ?? "",
-        validate: validateUrl,
-      });
-      if (activeUi.isCancel(url)) return cancelled(activeUi, "Installation cancelled.");
-      const key = await activeUi.password({
-        message: "Workspace-scoped agent API key (orr_ak_...); input stays hidden",
-        validate: validateKey,
-      });
-      if (activeUi.isCancel(key)) return cancelled(activeUi, "Installation cancelled.");
-      try {
-        credentialWrite = await writeCredentials({
-          url,
-          key,
-          configPath: targetConfigFile,
-          platform,
-          env,
-          dryRun: options.dryRun === true,
-        });
-        credentials = { url: credentialWrite.url, key: trimmed(key) };
-      } catch (error) {
-        activeUi.log.error(error?.message ?? "Could not write the Orrery credentials.");
-        return cancelled(activeUi, "Installation cancelled.");
+      let url = suppliedUrl;
+      if (url === null) {
+        if (suppliedKey && status.config.valid) {
+          url = status.config.url;
+        } else {
+          const answer = await activeUi.text({
+            message: "Orrery server URL",
+            placeholder: "https://orrery.example.com",
+            initialValue: status.config.url ?? trimmed(env.ORRERY_URL) ?? "",
+            validate: validateUrl,
+          });
+          if (activeUi.isCancel(answer)) return cancelled(activeUi, "Installation cancelled.");
+          url = answer;
+        }
       }
+
+      let key = null;
+      if (suppliedKey) {
+        try {
+          key = (await readKeyInput({ options, env, stdin: input })).key;
+        } catch (error) {
+          activeUi.log.error(redact(error?.message ?? "Could not read the supplied API key."));
+          return cancelled(activeUi, "Installation cancelled.");
+        }
+      } else {
+        const answer = await activeUi.password({
+          message: "Workspace-scoped agent API key (orr_ak_...); input stays hidden",
+          validate: validateKey,
+        });
+        if (activeUi.isCancel(answer)) return cancelled(activeUi, "Installation cancelled.");
+        key = answer;
+      }
+      pendingWrite = { url, key, keyFile: options.keyFile };
     }
 
+    // Confirm before the first disk mutation: declining must leave config.json
+    // and agent.key untouched.
     if (!options.yes) {
       const proceed = await activeUi.confirm({
         message: `Install Orrery into ${selectedIds.join(", ")}?`,
@@ -334,61 +438,61 @@ export async function runInteractiveInstaller({
       if (!proceed) return cancelled(activeUi, "Installation cancelled.");
     }
 
-    const results = [];
-    for (const id of selectedIds) {
-      const harness = getHarness(id);
-      if (harness === null) {
-        results.push({ id, ok: false, manual: false, message: `Unknown Integration: ${id}` });
-        activeUi.log.error(`Unknown Integration: ${id}`);
-        continue;
-      }
-
-      if (options.dryRun) {
-        let plan;
-        try {
-          plan = await harness.planInstall(context);
-        } catch (error) {
-          const message = error?.message ?? `${harness.name} could not be planned.`;
-          results.push({ id, ok: false, manual: false, message });
-          activeUi.log.error(`${harness.name}: ${message}`);
-          continue;
-        }
-        results.push({
-          id,
-          ok: plan.mode !== "error",
-          manual: plan.manual,
-          dryRun: true,
-          commands: plan.commands,
-          steps: plan.steps,
-          message: plan.summary,
-        });
-        activeUi.note(describePlan(plan), `${harness.name} dry run`);
-        continue;
-      }
-
-      const spinner = activeUi.spinner();
-      spinner.start(`Installing ${harness.name}...`);
-      let result;
+    if (pendingWrite !== null) {
       try {
-        result = await harness.install(context);
+        credentialWrite = await writeCredentials({
+          url: pendingWrite.url,
+          key: pendingWrite.key,
+          keyFile: pendingWrite.keyFile,
+          configPath: targetConfigFile,
+          platform,
+          env,
+          dryRun: options.dryRun === true,
+        });
+        const key = pendingWrite.key
+          ?? await readKeyFile(credentialWrite.keyFile);
+        credentials = { url: credentialWrite.url, key };
+        credentialSource = "config";
       } catch (error) {
-        result = { ok: false, manual: false, message: error?.message ?? "Installation failed." };
-      }
-      spinner.stop(result.ok ? `${harness.name} installed.` : `${harness.name} failed.`);
-      results.push({ id, ...result });
-      if (!result.ok) {
-        activeUi.log.error(`${harness.name}: ${result.message}`);
-        continue;
-      }
-      if (result.manual) {
-        activeUi.note(
-          [...(result.steps ?? []), ...(await harness.postInstallNotes(context))].join("\n- ").replace(/^/, "- "),
-          `${harness.name} manual steps`,
-        );
-      } else {
-        activeUi.note((await harness.postInstallNotes(context)).join("\n"), `${harness.name} next steps`);
+        activeUi.log.error(redact(error?.message ?? "Could not write the Orrery credentials."));
+        return cancelled(activeUi, "Installation cancelled.");
       }
     }
+
+    let spinner = null;
+    const results = await installHarnesses({
+      selected: selectedIds,
+      context,
+      dryRun: options.dryRun,
+      onStart: options.dryRun
+        ? null
+        : (harness) => {
+          spinner = activeUi.spinner();
+          spinner.start(`Installing ${harness.name}...`);
+        },
+      onResult: (result, harness) => {
+        const name = harness?.name ?? result.id;
+        if (options.dryRun) {
+          if (result.plan) activeUi.note(redact(describePlan(result.plan)), `${name} dry run`);
+          else if (!result.ok) activeUi.log.error(redact(`${name}: ${result.message}`));
+          return;
+        }
+        spinner?.stop(result.ok ? `${name} installed.` : `${name} failed.`);
+        spinner = null;
+        if (!result.ok) {
+          activeUi.log.error(redact(`${name}: ${result.message}`));
+          return;
+        }
+        if (result.manual) {
+          const steps = [...result.steps, ...result.notes]
+            .map((step) => `- ${step}`)
+            .join("\n");
+          activeUi.note(redact(steps), `${name} manual steps`);
+        } else {
+          activeUi.note(redact(result.notes.join("\n")), `${name} next steps`);
+        }
+      },
+    });
 
     let verification = null;
     if (options.dryRun) {
@@ -399,7 +503,14 @@ export async function runInteractiveInstaller({
       } else {
         const spinner = activeUi.spinner();
         spinner.start("Verifying Orrery /mcp connectivity...");
-        verification = await verifyConnectivity({ credentials });
+        try {
+          verification = await verifyConnectivity({ credentials });
+        } catch (error) {
+          verification = {
+            ok: false,
+            message: redact(error?.message ?? "Orrery /mcp verification failed."),
+          };
+        }
         spinner.stop(verification.ok ? "Orrery /mcp verified." : "Orrery /mcp verification failed.");
         if (verification.ok) {
           activeUi.log.success(
@@ -407,7 +518,7 @@ export async function runInteractiveInstaller({
               + `${verification.toolCount} tools).`,
           );
         } else {
-          activeUi.log.error(verification.message);
+          activeUi.log.error(redact(verification.message));
         }
       }
     }
@@ -418,7 +529,7 @@ export async function runInteractiveInstaller({
       ? null
       : {
         url: credentials.url instanceof URL ? credentials.url.href : credentials.url,
-        source: credentialWrite ? "config" : status.envActive ? "env" : "config",
+        source: credentialSource ?? (status.envActive ? "env" : "config"),
       };
     if (ok) {
       activeUi.outro(`Orrery installed for ${results.length} Harness(es).`);

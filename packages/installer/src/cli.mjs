@@ -2,70 +2,28 @@
 //
 // The CLI never prints a raw key. `--json` output is secret-free, non-JSON
 // warnings go to stderr, and every credential value stays in memory only.
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { parseArgs, usage } from "./args.mjs";
-import { inspectExistingCredentials, writeConfigCredentials } from "./credentials-store.mjs";
-import { createHarnessContext, detectAllHarnesses, getHarness } from "./harnesses.mjs";
-import { runInteractiveInstaller } from "./tui.mjs";
-import { verifyMcpConnectivity } from "./verify-mcp.mjs";
 import {
-  CREDENTIAL_ENV_VARS,
-  resolveCredentials,
-  trimmed,
-} from "./shared/credentials.mjs";
+  diskCredentialEnvironment,
+  inspectExistingCredentials,
+  writeConfigCredentials,
+} from "./credentials-store.mjs";
+import { hasKeySource, readKeyFile, readKeyInput } from "./credential-flags.mjs";
+import {
+  createHarnessContext,
+  detectAllHarnesses,
+  installHarnesses,
+} from "./harnesses.mjs";
+import { runInteractiveInstaller } from "./tui.mjs";
+import { PACKAGE_VERSION } from "./version.mjs";
+import { verifyMcpConnectivity } from "./verify-mcp.mjs";
+import { resolveCredentials } from "./shared/credentials.mjs";
 import { redact } from "./shared/hook-runtime.mjs";
 
-function packageVersion() {
-  try {
-    const manifest = JSON.parse(
-      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-    );
-    return typeof manifest.version === "string" ? manifest.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-
-export const VERSION = packageVersion();
+export const VERSION = PACKAGE_VERSION;
 
 function writeLine(stream, text) {
   stream.write(`${text}\n`);
-}
-
-function diskEnvironment(configPath, env) {
-  const diskEnv = { ...env };
-  for (const name of CREDENTIAL_ENV_VARS) delete diskEnv[name];
-  diskEnv.ORRERY_CONFIG_FILE = configPath;
-  return diskEnv;
-}
-
-async function readStdinText(input) {
-  let text = "";
-  input.setEncoding?.("utf8");
-  for await (const chunk of input) text += chunk;
-  return text;
-}
-
-async function readKeySource({ options, env, stdin }) {
-  if (options.keyEnv !== null) {
-    const value = trimmed(env[options.keyEnv]);
-    if (value === null) {
-      throw new Error(`Environment variable ${options.keyEnv} is not set or is empty.`);
-    }
-    return { key: value };
-  }
-  if (options.keyStdin) {
-    const value = trimmed(await readStdinText(stdin));
-    if (value === null) throw new Error("No API key was read from stdin.");
-    return { key: value };
-  }
-  if (options.keyFile !== null) return { key: null };
-  return { key: null };
-}
-
-function hasKeySource(options) {
-  return options.keyFile !== null || options.keyEnv !== null || options.keyStdin;
 }
 
 /**
@@ -80,7 +38,6 @@ async function prepareCredentials({
   stdin,
   fs,
 }) {
-  const readFileImpl = fs?.readFile ?? readFile;
   let url = options.url;
   const keySource = hasKeySource(options);
   if (url === null && keySource) {
@@ -97,7 +54,7 @@ async function prepareCredentials({
     if (!keySource) {
       throw new Error("Provide the API key with --key-stdin, --key-env, or --key-file.");
     }
-    const input = await readKeySource({ options, env, stdin });
+    const input = await readKeyInput({ options, env, stdin });
     const write = await writeConfigCredentials({
       url,
       key: input.key,
@@ -108,15 +65,9 @@ async function prepareCredentials({
       dryRun: options.dryRun,
       fs: fs ?? undefined,
     });
-    let key = input.key;
-    if (key === null) {
-      try {
-        key = trimmed(await readFileImpl(write.keyFile, "utf8"));
-      } catch {
-        throw new Error(`Could not read the Orrery key file ${write.keyFile}.`);
-      }
-      if (key === null) throw new Error(`The Orrery key file ${write.keyFile} is empty.`);
-    }
+    const key = input.key ?? await readKeyFile(write.keyFile, {
+      readFileImpl: fs?.readFile,
+    });
     return {
       credentials: { url: write.url, key },
       write,
@@ -124,16 +75,18 @@ async function prepareCredentials({
     };
   }
 
-  if (status.config.valid && status.config.keyReadable) {
-    const credentials = await resolveCredentials({
-      env: diskEnvironment(status.config.path, env),
-      platform,
-    });
-    return { credentials, write: null, source: "config" };
-  }
+  // ADR 0001: any non-empty credential environment variable selects the env
+  // source and completely shadows config.json, even a partial or invalid env.
   if (status.envActive) {
     const credentials = await resolveCredentials({ env, platform });
     return { credentials, write: null, source: "env" };
+  }
+  if (status.config.valid && status.config.keyReadable) {
+    const credentials = await resolveCredentials({
+      env: diskCredentialEnvironment(status.config.path, env),
+      platform,
+    });
+    return { credentials, write: null, source: "config" };
   }
   throw new Error(
     "Orrery is not configured. Pass --url with --key-stdin, --key-env, or --key-file, "
@@ -193,84 +146,6 @@ function printListHuman(detections, status, stdout) {
     `  environment: ${status.envActive ? status.activeVariables.join(", ") : "none"}`,
   );
   if (status.warning) writeLine(stdout, `  warning: ${status.warning}`);
-}
-
-function planSummary(plan) {
-  return {
-    id: plan.id,
-    mode: plan.mode,
-    manual: plan.manual,
-    source: plan.source,
-    commands: plan.commands,
-    steps: plan.steps,
-    message: plan.summary,
-  };
-}
-
-function sanitizeResult(id, result) {
-  return {
-    id,
-    ok: result.ok === true,
-    manual: result.manual === true,
-    message: result.message ?? null,
-    commands: result.commands ?? result.plan?.commands ?? [],
-    steps: result.steps ?? result.plan?.steps ?? [],
-    notes: result.notes ?? [],
-  };
-}
-
-async function installSelected({ selected, context, options, stdout, stderr }) {
-  const results = [];
-  for (const id of selected) {
-    const harness = getHarness(id);
-    if (harness === null) {
-      const message = `Unknown Integration: ${id}`;
-      writeLine(stderr, `error: ${message}`);
-      results.push({ id, ok: false, manual: false, message, commands: [], steps: [], notes: [] });
-      continue;
-    }
-
-    if (options.dryRun) {
-      let plan;
-      try {
-        plan = await harness.planInstall(context);
-      } catch (error) {
-        const message = redact(error?.message ?? `${harness.name} could not be planned.`);
-        writeLine(stderr, `error: ${harness.name}: ${message}`);
-        results.push({
-          id, ok: false, manual: false, message, commands: [], steps: [], notes: [],
-        });
-        continue;
-      }
-      const notes = plan.mode === "error" ? [] : await harness.postInstallNotes(context);
-      const result = sanitizeResult(id, {
-        ok: plan.mode !== "error",
-        manual: plan.manual,
-        message: plan.summary,
-        commands: plan.commands,
-        steps: plan.steps,
-        notes,
-      });
-      results.push({ ...result, plan: planSummary(plan) });
-      continue;
-    }
-
-    let installed;
-    try {
-      installed = await harness.install(context);
-    } catch (error) {
-      installed = {
-        ok: false,
-        manual: false,
-        message: redact(error?.message ?? `${harness.name} failed.`),
-      };
-    }
-    const notes = installed.ok ? await harness.postInstallNotes(context) : [];
-    const result = sanitizeResult(id, { ...installed, notes });
-    results.push(result);
-    if (!result.ok) writeLine(stderr, `error: ${harness.name}: ${result.message}`);
-  }
-  return results;
 }
 
 function printCredentialSummary(prepared, stdout) {
@@ -399,6 +274,14 @@ export async function runCli(argv = [], overrides = {}) {
       );
       return 2;
     }
+    if (options.json) {
+      writeLine(
+        stderr,
+        "error: --json requires --list, --harness, or --all-detected; "
+          + "interactive prompts cannot emit clean JSON.",
+      );
+      return 2;
+    }
     const summary = await runInteractiveInstaller({
       context,
       options,
@@ -413,7 +296,6 @@ export async function runCli(argv = [], overrides = {}) {
       writeCredentials: overrides.writeCredentials ?? writeConfigCredentials,
       verifyConnectivity: overrides.verifyConnectivity ?? verifyMcpConnectivity,
     });
-    if (options.json) stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return summary.ok ? 0 : 1;
   }
 
@@ -445,12 +327,15 @@ export async function runCli(argv = [], overrides = {}) {
   }
   if (status.warning) writeLine(stderr, `warning: ${status.warning}`);
 
-  const results = await installSelected({
+  const results = await installHarnesses({
     selected,
     context,
-    options,
-    stdout,
-    stderr,
+    dryRun: options.dryRun,
+    onResult: (result, harness) => {
+      if (!result.ok) {
+        writeLine(stderr, `error: ${harness?.name ?? result.id}: ${result.message}`);
+      }
+    },
   });
 
   let verification;

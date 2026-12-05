@@ -3,7 +3,7 @@
   "version": "0.1.2",
   "type": "module",
   "license": "MIT",
-  "description": "Interactive installer for Orrery AI harness integrations: detect Harnesses, install their plugins, configure credentials, and verify /mcp.",
+  "description": "Installer for Orrery Integrations: detect Harnesses, install each Integration, configure credentials, and verify /mcp.",
   "repository": {
     "type": "git",
     "url": "https://github.com/forge-orbit/orrery-integrations.git",

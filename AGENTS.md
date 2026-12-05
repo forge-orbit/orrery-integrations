@@ -10,7 +10,7 @@ The installer is the only package that declares a runtime dependency (`@clack/pr
 
 Hermes tests run separately with zero third-party packages: `python3 -m unittest discover -s harnesses/hermes/tests -p 'test_*.py' -v`. CI runs both the Node 22 suite and the Python 3.12 suite.
 
-Release packaging is zero-dependency too. `pnpm run package:release` (or `node scripts/package-release.mjs [--out <dir>]`, default `dist/release`) refuses to run while a bundled JS shared runtime — including `packages/installer/src/shared/` — has drifted, then stages clean standalone bundles for all 10 Integrations plus deterministic `.tar.gz` archives and `SHA256SUMS` without calling external `tar` or `zip`. `--bundles-only` stages just `bundles/` for the installer's `prepack`. Python `tests/`, `__pycache__/`, and `*.pyc` are excluded from the Hermes bundle. `dist/` is gitignored, as is `packages/installer/bundles/`.
+Release packaging is zero-dependency too. `pnpm run package:release` (or `node scripts/package-release.mjs [--out <dir>]`, default `dist/release`) refuses to run while a bundled JS shared runtime — including `packages/installer/src/shared/` — has drifted, then stages clean standalone bundles for all 10 Integrations plus deterministic `.tar.gz` archives and `SHA256SUMS` without calling external `tar` or `zip`. `--bundles-only` stages `<out>/<id>/` directly (no nested `bundles/`) for the installer's `prepack`. Python `tests/`, `__pycache__/`, and `*.pyc` are excluded from the Hermes bundle. `dist/` is gitignored, as is `packages/installer/bundles/`.
 
 Follow [CODING_STANDARDS.md](CODING_STANDARDS.md), [GLOSSARY.md](GLOSSARY.md), and `docs/adr/`.
 

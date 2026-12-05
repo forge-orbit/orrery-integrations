@@ -996,14 +996,16 @@ test("bundles-only staging skips archives and checksums for the installer prepac
   const release = await packageRelease({ outDir, bundlesOnly: true });
 
   assert.equal(release.bundlesOnly, true);
+  assert.equal(release.bundleRoot, outDir);
   assert.equal(release.installer, true, "the installer shared core must be parity-checked");
   assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
   assert.equal(release.archives.length, 0);
   assert.equal(release.checksumFile, null);
+  assert.equal(existsSync(join(outDir, "bundles")), false, "bundles-only must not nest another bundles/ directory");
   assert.equal(existsSync(join(outDir, "archives")), false);
   assert.equal(existsSync(join(outDir, "SHA256SUMS")), false);
   for (const id of ALL_INTEGRATIONS) {
-    const bundleDir = join(outDir, "bundles", id);
+    const bundleDir = join(outDir, id);
     assert.ok(existsSync(bundleDir), `${id} bundle directory is missing`);
     assert.ok((await walkFiles(bundleDir)).length > 0, `${id} bundle is empty`);
   }

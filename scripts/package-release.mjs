@@ -2,9 +2,10 @@
 //
 // Stages a clean, standalone `<out>/bundles/<id>/` directory per Integration,
 // then writes deterministic POSIX USTAR `.tar.gz` archives and a SHA256SUMS
-// manifest. Node 22+ built-ins only: `node:zlib` for gzip and `node:crypto` for
-// checksums, so it runs the same on Linux, macOS, and Windows without invoking
-// an external `tar` or `zip` binary.
+// manifest. `--bundles-only` skips the archives and stages directly into
+// `<out>/<id>/` for the installer package's `prepack`. Node 22+ built-ins only:
+// `node:zlib` for gzip and `node:crypto` for checksums, so it runs the same on
+// Linux, macOS, and Windows without invoking an external `tar` or `zip` binary.
 //
 // Before staging it refuses to run while any Bridge Integration's bundled copy
 // of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any JS
@@ -254,10 +255,10 @@ function assertBundleContainment(text, relativePath, displayPath = relativePath)
   }
 }
 
-/** Copy one Integration into `<out>/bundles/<id>/`, preserving mode bits. */
-async function stageBundle({ root, outDir, id }) {
+/** Copy one Integration into `<bundleRoot>/<id>/`, preserving mode bits. */
+async function stageBundle({ root, bundleRoot, id }) {
   const sourceDir = join(root, "harnesses", id);
-  const bundleDir = join(outDir, "bundles", id);
+  const bundleDir = join(bundleRoot, id);
   let count = 0;
   for (const file of await listBundleFiles(sourceDir)) {
     const destination = join(bundleDir, file.relativePath);
@@ -367,6 +368,7 @@ async function readVersion(root) {
  *   root: string,
  *   version: string,
  *   bundlesOnly: boolean,
+ *   bundleRoot: string,
  *   integrations: string[],
  *   kinds: Record<string, "bridge" | "cloud" | "in-process">,
  *   bridges: string[],
@@ -398,20 +400,21 @@ export async function packageRelease({
   }
 
   await rm(targetDir, { recursive: true, force: true });
-  await mkdir(join(targetDir, "bundles"), { recursive: true });
+  const bundleRoot = bundlesOnly ? targetDir : join(targetDir, "bundles");
+  await mkdir(bundleRoot, { recursive: true });
   if (!bundlesOnly) await mkdir(join(targetDir, "archives"), { recursive: true });
 
   const bundles = [];
   const archives = [];
   const checksumLines = [];
   for (const id of integrations) {
-    bundles.push(await stageBundle({ root: rootDir, outDir: targetDir, id }));
+    bundles.push(await stageBundle({ root: rootDir, bundleRoot, id }));
     if (bundlesOnly) continue;
 
     const archiveName = `orrery-${id}-v${version}.tar.gz`;
     const archiveRelativePath = `archives/${archiveName}`;
     const archivePath = join(targetDir, archiveRelativePath);
-    const archive = await createTarGz(join(targetDir, "bundles", id));
+    const archive = await createTarGz(join(bundleRoot, id));
     await writeFile(archivePath, archive);
     const sha256 = createHash("sha256").update(archive).digest("hex");
     archives.push({ id, path: archivePath, sha256, bytes: archive.length });
@@ -429,6 +432,7 @@ export async function packageRelease({
     root: rootDir,
     version,
     bundlesOnly,
+    bundleRoot,
     integrations,
     kinds,
     bridges,
@@ -442,7 +446,7 @@ export async function packageRelease({
 
 function usage() {
   return "Usage: node scripts/package-release.mjs [--out <dir>] [--bundles-only]\n"
-    + "  --bundles-only  Stage bundles/ only; skip .tar.gz archives and SHA256SUMS.\n"
+    + "  --bundles-only  Stage directly into <out>/<id>/; skip archives and SHA256SUMS.\n"
     + `Default output: ${DEFAULT_OUT_DIR}`;
 }
 

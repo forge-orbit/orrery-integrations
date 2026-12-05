@@ -1,8 +1,8 @@
 # `@forge-orbit/orrery-integrations`
 
 Interactive installer for Orrery Integrations. It detects installed Harnesses,
-installs the selected Orrery plugin through each Harness's native CLI, writes an
-ADR 0001 Credential Source, and verifies `/mcp` connectivity.
+installs the selected Orrery Integration through each Harness's native CLI, writes
+an ADR 0001 Credential Source, and verifies `/mcp` connectivity.
 
 The installer is the only package in this repository with a runtime dependency
 (`@clack/prompts`). Every installed Integration remains zero-dependency on
@@ -63,7 +63,7 @@ Raw `--key <secret>` is intentionally unsupported: a secret on argv leaks into
 | `--dry-run` | Print planned file writes and install commands; mutate nothing. |
 | `--yes` | Skip the interactive confirmation. |
 | `--list` | Show detected Harnesses and credential status. |
-| `--json` | Emit secret-free machine-readable output. |
+| `--json` | Emit secret-free machine-readable output; requires `--list`, `--harness`, or `--all-detected`. |
 | `--help`, `--version` | Usage or installed version. |
 
 ## Credentials
@@ -84,7 +84,7 @@ If any `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`,
 installer warns that the environment Credential Source overrides `config.json`.
 It never combines the two sources.
 
-## Harness installs
+## Integration installs
 
 | Harness | Native install |
 | --- | --- |
@@ -93,14 +93,16 @@ It never combines the two sources.
 | Cursor | Manual Customize/Marketplace install of `forge-orbit/orrery-integrations` → `orrery@forge-orbit` |
 | Devin | `devin plugins install --local <bundle>` or the repository subdirectory |
 | Devin Cloud | Repository subdirectory or the Customize Connect sheet for `${ORRERY_URL}/mcp` |
-| Gemini CLI | `gemini extensions install <bundle>` |
+| Gemini CLI | `gemini extensions install <bundle> --consent --skip-settings` |
 | Antigravity | `agy plugin install <bundle>` |
 | Pi | `pi install <bundle>` or `npm:@forge-orbit/pi-orrery` |
-| OpenCode V2 | `opencode plugin add <bundle>` or `@forge-orbit/opencode-orrery` |
+| OpenCode V2 | Add `<bundle>` to the `plugins` array in `opencode.json`, or use `opencode plugin add @forge-orbit/opencode-orrery` |
 | Hermes | `hermes plugins install <bundle> --enable` |
 
 Cursor has no supported non-interactive plugin install, so the installer
 surfaces the exact Marketplace steps instead of editing Cursor internals.
+OpenCode's local directory install uses the documented `opencode.json`
+`plugins` entry rather than a CLI form it does not support.
 
 ## How it fits the monorepo
 
@@ -110,9 +112,9 @@ surfaces the exact Marketplace steps instead of editing Cursor internals.
 - `@clack/prompts` is loaded lazily only for a real interactive terminal. In a
   zero-install checkout or non-TTY run, a `node:readline/promises` fallback is
   used.
-- `npm pack` / `npm publish` run `prepack`, which stages all ten clean bundles
-  into `bundles/` with `node ../../scripts/package-release.mjs --out ./bundles
-  --bundles-only`. `bundles/` is gitignored.
+- `npm pack` / `npm publish` run `prepack`, which stages each Integration
+  directly into `bundles/<id>/` with `node ../../scripts/package-release.mjs
+  --out ./bundles --bundles-only`. `bundles/` is gitignored.
 - Root `pnpm test` includes `packages/*/src/**/*.test.mjs` and needs no install.
 
 ## Development
@@ -123,4 +125,4 @@ pnpm package:installer   # stage packages/installer/bundles/
 npm pack --dry-run        # from packages/installer after staging
 ```
 
-MIT — see [`../../LICENSE`](../../LICENSE).
+MIT — see the [repository license](https://github.com/forge-orbit/orrery-integrations/blob/main/LICENSE).

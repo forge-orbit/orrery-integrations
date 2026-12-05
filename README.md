@@ -285,7 +285,7 @@ The packager refuses to run while any bundled shared runtime has drifted, includ
 - `dist/release/archives/orrery-<id>-v<version>.tar.gz` — deterministic POSIX USTAR archives whose root is the bundle contents, ready for Marketplace submission or root-manifest installers such as Gemini CLI and Antigravity.
 - `dist/release/SHA256SUMS` — SHA-256 digests for every archive.
 
-Pass `--bundles-only` to stage just `bundles/` without archives or `SHA256SUMS`; the installer package uses that mode for `prepack`.
+Pass `--bundles-only` to stage each Integration directly into `<out>/<id>/` without archives or `SHA256SUMS`; the installer package uses that mode for `prepack` with `--out ./bundles`.
 
 `dist/` is gitignored. The packager uses only `node:zlib` and `node:crypto`, so it does not shell out to `tar` or `zip`.
 

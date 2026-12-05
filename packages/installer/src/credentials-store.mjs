@@ -32,6 +32,18 @@ function pathFor(platform) {
   return platform === "win32" ? win32 : posix;
 }
 
+/**
+ * Build an environment that forces the config-file Credential Source after
+ * inspection proved no ORRERY_* variable is active. Callers must never use this
+ * to bypass an active environment source (ADR 0001).
+ */
+export function diskCredentialEnvironment(configPath, env) {
+  const diskEnv = { ...env };
+  for (const name of CREDENTIAL_ENV_VARS) delete diskEnv[name];
+  diskEnv.ORRERY_CONFIG_FILE = configPath;
+  return diskEnv;
+}
+
 function resolveUserPath(value, env, platform, cwd) {
   const expanded = expandTilde(value, env, platform);
   if (expanded === null) return null;

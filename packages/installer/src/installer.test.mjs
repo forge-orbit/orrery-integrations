@@ -27,6 +27,7 @@ import { verifyMcpConnectivity } from "./verify-mcp.mjs";
 import { runCli } from "./cli.mjs";
 import { CANCEL, runInteractiveInstaller } from "./tui.mjs";
 import { resolveCredentials } from "./shared/credentials.mjs";
+import { packageRelease } from "../../../scripts/package-release.mjs";
 
 const BIN = resolve(fileURLToPath(new URL("../bin/orrery-integrations.mjs", import.meta.url)));
 const REPOSITORY = "forge-orbit/orrery-integrations";
@@ -65,6 +66,8 @@ function collector() {
 
 function baselineEnv(extra = {}) {
   const env = { ...extra };
+  if (env.HOME !== undefined && env.USERPROFILE === undefined) env.USERPROFILE = env.HOME;
+  if (env.USERPROFILE !== undefined && env.HOME === undefined) env.HOME = env.USERPROFILE;
   for (const name of BASELINE_ENV_VARS) {
     if (env[name] === undefined && process.env[name] !== undefined) {
       env[name] = process.env[name];
@@ -549,16 +552,16 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
       ["devin", "plugins", "install", `${REPOSITORY}#harnesses/devin-cloud`],
     ],
     "gemini-cli": [
-      ["gemini", "extensions", "install", join(packageRoot, "bundles", "gemini-cli")],
+      [
+        "gemini", "extensions", "install", join(packageRoot, "bundles", "gemini-cli"),
+        "--consent", "--skip-settings",
+      ],
     ],
     antigravity: [
       ["agy", "plugin", "install", join(packageRoot, "bundles", "antigravity")],
     ],
     pi: [
       ["pi", "install", join(packageRoot, "bundles", "pi")],
-    ],
-    opencode: [
-      ["opencode", "plugin", "add", join(packageRoot, "bundles", "opencode")],
     ],
     hermes: [
       ["hermes", "plugins", "install", join(packageRoot, "bundles", "hermes"), "--enable"],
@@ -604,6 +607,28 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
     assert.deepEqual(runs, [], "a manual install must never execute a file edit");
   });
 
+  await t.test("OpenCode bundled mode reports the opencode.json plugins entry", async () => {
+    const runs = [];
+    const context = await makeContext({
+      detected: ["opencode"],
+      packageRoot,
+      repoRoot,
+      run: async (planned) => runs.push(planned),
+    });
+    const harness = getHarness("opencode");
+    const plan = await harness.planInstall(context);
+    const bundleDir = join(packageRoot, "bundles", "opencode");
+    assert.equal(plan.mode, "manual");
+    assert.deepEqual(plan.commands, []);
+    assert.match(plan.steps.join("\n"), /opencode\.json/);
+    assert.ok(plan.steps.join("\n").includes(bundleDir),
+      "the plan must name the exact local bundle path");
+    const result = await harness.install(context);
+    assert.equal(result.ok, true);
+    assert.equal(result.manual, true);
+    assert.deepEqual(runs, [], "a local OpenCode install must not run an unsupported CLI command");
+  });
+
   await t.test("remote source selects native package commands", async () => {
     const context = await makeContext({
       detected: ["pi", "opencode", "hermes", "devin"],
@@ -629,13 +654,13 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
       detected: ["claude-code"],
       run: async (planned) => {
         runs.push(planned);
-        if (planned.args.includes("install")) throw new Error("simulated install failure");
+        if (planned.args.includes("marketplace")) throw new Error("simulated marketplace failure");
       },
     });
     const result = await getHarness("claude-code").install(context);
     assert.equal(result.ok, false);
-    assert.match(result.message, /simulated install failure/);
-    assert.equal(runs.length, 2, "the second command must not run after the first failure");
+    assert.match(result.message, /simulated marketplace failure/);
+    assert.equal(runs.length, 1, "the second command must not run after the first failure");
   });
 
   await t.test("detection pre-selects binaries and the Cursor directory", async () => {
@@ -689,6 +714,31 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
     }
     assert.match((await getHarness("hermes").postInstallNotes(context)).join("\n"), /~\/\.hermes\/\.env/);
   });
+});
+
+test("bundles-only staging resolves all ten Integrations outside the monorepo", {
+  timeout: 120_000,
+}, async (t) => {
+  const packageRoot = await tempDir(t, "orrery-installer-staged-");
+  const outDir = join(packageRoot, "bundles");
+  const release = await packageRelease({ outDir, bundlesOnly: true });
+
+  assert.equal(release.bundlesOnly, true);
+  assert.equal(release.bundleRoot, outDir);
+  assert.equal(existsSync(join(outDir, "bundles")), false,
+    "bundles-only must stage directly into <out>/<id>, never <out>/bundles/<id>");
+  for (const id of HARNESS_IDS) {
+    assert.ok(existsSync(join(outDir, id)), `${id} was not staged directly under ${outDir}`);
+    const resolved = await resolveBundleDir(id, {
+      packageRoot,
+      repoRoot: "/nonexistent/repo",
+      platform: "linux",
+    });
+    assert.equal(resolved, join(outDir, id), `${id} must resolve from the staged package root`);
+  }
+  assert.ok(existsSync(join(outDir, "gemini-cli", "gemini-extension.json")));
+  assert.ok(existsSync(join(outDir, "antigravity", "plugin.json")));
+  assert.ok(existsSync(join(outDir, "pi", "package.json")));
 });
 
 test("verify-mcp checks JSON, SSE, subpaths, redirects, 401, and unreachable servers", async (t) => {
@@ -787,6 +837,76 @@ test("the non-interactive CLI continues after one Harness fails and never prints
   assert.equal((await stat(configFile)).mode & 0o777, 0o600);
 });
 
+test("non-interactive credentials honor ADR 0001 environment precedence", async (t) => {
+  const home = await tempDir(t, "orrery-installer-env-precedence-");
+  await writeConfigCredentials({
+    url: "https://disk.example.com",
+    key: "orrery-disk-secret",
+    env: { HOME: home },
+    platform: "linux",
+  });
+  const configPath = join(home, ".config", "orrery", "config.json");
+  const before = await readFile(configPath, "utf8");
+
+  await t.test("a complete ambient environment shadows an existing config.json", async () => {
+    const envSecret = "orr_ak_environment_secret";
+    const stdout = collector();
+    const stderr = collector();
+    const code = await runCli([
+      "--harness", "cursor",
+      "--json",
+      "--no-verify",
+      "--yes",
+    ], {
+      env: {
+        HOME: home,
+        ORRERY_URL: "https://env.example.com",
+        ORRERY_API_KEY: envSecret,
+      },
+      platform: "linux",
+      stdin: Readable.from([]),
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      which: async () => null,
+      directoryExists: async () => false,
+    });
+    assert.equal(code, 0, stderr.text());
+    const summary = JSON.parse(stdout.text());
+    assert.equal(summary.credentials.source, "env");
+    assert.equal(summary.credentials.url, "https://env.example.com/");
+    assert.ok(!stdout.text().includes(envSecret));
+    assert.ok(!stderr.text().includes(envSecret));
+    assert.equal(await readFile(configPath, "utf8"), before,
+      "verification must not rewrite the shadowed config.json");
+  });
+
+  await t.test("a partial ambient environment fails without borrowing from config.json", async () => {
+    const stdout = collector();
+    const stderr = collector();
+    const code = await runCli([
+      "--harness", "cursor",
+      "--json",
+      "--no-verify",
+      "--yes",
+    ], {
+      env: {
+        HOME: home,
+        ORRERY_URL: "https://partial.example.com",
+      },
+      platform: "linux",
+      stdin: Readable.from([]),
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      which: async () => null,
+      directoryExists: async () => false,
+    });
+    assert.equal(code, 2);
+    assert.match(stderr.text(), /ORRERY_API_KEY/);
+    assert.match(stderr.text(), /environment Credential Source/);
+    assert.equal(await readFile(configPath, "utf8"), before);
+  });
+});
+
 test("the installer binary runs end to end against a real loopback Orrery /mcp", {
   timeout: 60_000,
 }, async (t) => {
@@ -870,6 +990,26 @@ test("the installer binary runs end to end against a real loopback Orrery /mcp",
   });
 });
 
+test("--json is rejected when an interactive run would prompt", async (t) => {
+  const home = await tempDir(t, "orrery-installer-json-interactive-");
+  const ui = mockUi();
+  const stdout = collector();
+  const stderr = collector();
+  const code = await runCli(["--json"], {
+    env: { HOME: home },
+    platform: "linux",
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    ui,
+    which: async () => null,
+    directoryExists: async () => false,
+  });
+  assert.equal(code, 2);
+  assert.match(stderr.text(), /--json requires/);
+  assert.equal(ui.calls.selects.length, 0, "the TUI must not start after a JSON rejection");
+  assert.equal(stdout.text(), "");
+});
+
 test("the interactive TUI pre-selects detections, reuses config, and cancels cleanly", async (t) => {
   const home = await tempDir(t, "orrery-installer-tui-");
   const secret = "orrery-tui-reuse-secret";
@@ -921,6 +1061,63 @@ test("the interactive TUI pre-selects detections, reuses config, and cancels cle
     assert.equal(summary.ok, false);
     assert.equal(ui.calls.cancels.length, 1);
     assert.equal(ui.calls.texts.length, 0);
+  });
+
+  await t.test("declining the final confirmation writes no files", async () => {
+    const freshHome = await tempDir(t, "orrery-installer-tui-decline-");
+    const configFile = join(freshHome, "config.json");
+    const ui = mockUi({
+      chosen: ["cursor"],
+      confirmations: [false],
+      textValue: "https://orrery.example.com",
+      passwordValue: "orrery-declined-secret",
+    });
+    const context = await makeContext({ detected: [] });
+    const summary = await runInteractiveInstaller({
+      context,
+      options: { verify: false },
+      ui,
+      env: { HOME: freshHome },
+      platform: "linux",
+      configFile,
+      verify: false,
+    });
+    assert.equal(summary.cancelled, true);
+    assert.equal(summary.ok, false);
+    assert.equal(ui.calls.confirms.length, 1);
+    assert.equal(existsSync(configFile), false, "declining must not write config.json");
+    assert.equal(existsSync(join(freshHome, "agent.key")), false,
+      "declining must not write the API key");
+  });
+
+  await t.test("honors supplied --url and --key-env without prompting", async () => {
+    const freshHome = await tempDir(t, "orrery-installer-tui-flags-");
+    const configFile = join(freshHome, "config.json");
+    const suppliedSecret = "orr_ak_supplied_flag_secret";
+    const ui = mockUi({ chosen: ["cursor"], confirmations: [true] });
+    const context = await makeContext({ detected: [] });
+    const summary = await runInteractiveInstaller({
+      context,
+      options: {
+        url: "https://provided.example.com",
+        keyEnv: "ORRERY_PROVIDED_KEY",
+        verify: false,
+      },
+      ui,
+      env: { HOME: freshHome, ORRERY_PROVIDED_KEY: suppliedSecret },
+      platform: "linux",
+      configFile,
+      verify: false,
+    });
+    assert.equal(summary.ok, true);
+    assert.equal(ui.calls.texts.length, 0, "--url must not be prompted again");
+    assert.equal(ui.calls.passwords.length, 0, "--key-env must not be prompted again");
+    assert.equal(ui.calls.confirms.length, 1, "only the final confirmation is asked");
+    assert.equal((await stat(configFile)).mode & 0o777, 0o600);
+    const config = JSON.parse(await readFile(configFile, "utf8"));
+    assert.equal(config.url, "https://provided.example.com/");
+    assert.equal(summary.credentials.source, "config");
+    assert.ok(!JSON.stringify(summary).includes(suppliedSecret));
   });
 
   await t.test("prompts for URL and key, writes 0600 credentials, and logs no secret", async () => {

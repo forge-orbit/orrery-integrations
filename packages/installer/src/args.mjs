@@ -7,20 +7,9 @@
 //
 // Raw `--key <secret>` is deliberately unsupported: a secret on argv leaks into
 // `ps` output and shell history. Use `--key-stdin`, `--key-env`, or `--key-file`.
+import { HARNESS_IDS } from "./ids.mjs";
 
-/** Every Integration ID the installer can select, in display order. */
-export const HARNESS_IDS = Object.freeze([
-  "claude-code",
-  "codex",
-  "cursor",
-  "devin",
-  "devin-cloud",
-  "gemini-cli",
-  "antigravity",
-  "pi",
-  "opencode",
-  "hermes",
-]);
+export { HARNESS_IDS };
 
 /** Install sources understood by `--source`. */
 export const INSTALL_SOURCES = Object.freeze(["bundled", "remote"]);

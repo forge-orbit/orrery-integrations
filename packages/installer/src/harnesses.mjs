@@ -12,33 +12,13 @@ import { posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homeDirectory } from "./shared/credentials.mjs";
 import { redact } from "./shared/hook-runtime.mjs";
+import { HARNESS_IDS } from "./ids.mjs";
+
+export { HARNESS_IDS };
 
 const REPOSITORY = "forge-orbit/orrery-integrations";
 const DEFAULT_PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DEFAULT_REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-
-/** Every Integration ID in display order. */
-export const HARNESS_IDS = Object.freeze([
-  "claude-code",
-  "codex",
-  "cursor",
-  "devin",
-  "devin-cloud",
-  "gemini-cli",
-  "antigravity",
-  "pi",
-  "opencode",
-  "hermes",
-]);
-
-/** Integrations whose native install command accepts a local bundle path. */
-export const LOCAL_BUNDLE_HARNESSES = Object.freeze([
-  "gemini-cli",
-  "antigravity",
-  "pi",
-  "opencode",
-  "hermes",
-]);
 
 function pathFor(platform) {
   return platform === "win32" ? win32 : posix;
@@ -257,10 +237,6 @@ function missingBundle(id) {
     + `--out packages/installer/bundles --bundles-only\` first, or use --source remote.`;
 }
 
-async function requireBundle(id, ctx) {
-  return ctx.bundleDir(id);
-}
-
 /** Execute (or describe) a plan. A failed command stops that Harness only. */
 export async function installPlan(plan, ctx) {
   if (plan.mode === "error") {
@@ -313,6 +289,134 @@ export async function installPlan(plan, ctx) {
   };
 }
 
+function summaryOfPlan(plan) {
+  return {
+    id: plan.id,
+    mode: plan.mode,
+    manual: plan.manual,
+    source: plan.source,
+    commands: plan.commands,
+    steps: plan.steps,
+    message: plan.summary,
+  };
+}
+
+/**
+ * Execute a selection through the shared adapter loop. Each Harness is
+ * independent: a plan or install failure is recorded in the results and never
+ * aborts the remaining Harnesses.
+ *
+ * `onStart(harness, id)` and `onResult(result, harness)` let the CLI and TUI add
+ * their own progress output without duplicating plan/install/notes handling.
+ *
+ * @returns {Promise<Array<{
+ *   id: string, ok: boolean, manual: boolean, message: string | null,
+ *   commands: object[], steps: string[], notes: string[],
+ *   dryRun?: boolean, plan?: object,
+ * }>>}
+ */
+export async function installHarnesses({
+  selected,
+  context,
+  dryRun = false,
+  onStart = null,
+  onResult = null,
+} = {}) {
+  const results = [];
+  for (const id of selected) {
+    const harness = getHarness(id);
+    if (harness === null) {
+      const result = {
+        id,
+        ok: false,
+        manual: false,
+        message: `Unknown Integration: ${id}`,
+        commands: [],
+        steps: [],
+        notes: [],
+      };
+      results.push(result);
+      onResult?.(result, null);
+      continue;
+    }
+
+    onStart?.(harness, id);
+    if (dryRun) {
+      let plan;
+      try {
+        plan = await harness.planInstall(context);
+      } catch (error) {
+        const result = {
+          id,
+          ok: false,
+          manual: false,
+          message: redact(error?.message ?? `${harness.name} could not be planned.`),
+          commands: [],
+          steps: [],
+          notes: [],
+          dryRun: true,
+        };
+        results.push(result);
+        onResult?.(result, harness);
+        continue;
+      }
+      let notes = [];
+      if (plan.mode !== "error") {
+        try {
+          notes = await harness.postInstallNotes(context);
+        } catch {
+          notes = [];
+        }
+      }
+      const result = {
+        id,
+        ok: plan.mode !== "error",
+        manual: plan.manual === true,
+        message: plan.summary ?? null,
+        commands: plan.commands ?? [],
+        steps: plan.steps ?? [],
+        notes,
+        dryRun: true,
+        plan: summaryOfPlan(plan),
+      };
+      results.push(result);
+      onResult?.(result, harness);
+      continue;
+    }
+
+    let installed;
+    try {
+      installed = await harness.install(context);
+    } catch (error) {
+      installed = {
+        ok: false,
+        manual: false,
+        message: redact(error?.message ?? `${harness.name} failed.`),
+      };
+    }
+    let notes = [];
+    if (installed.ok) {
+      try {
+        notes = await harness.postInstallNotes(context);
+      } catch {
+        notes = [];
+      }
+    }
+    const result = {
+      id,
+      ok: installed.ok === true,
+      manual: installed.manual === true,
+      message: installed.message ?? null,
+      commands: installed.commands ?? [],
+      steps: installed.steps ?? [],
+      notes,
+    };
+    results.push(result);
+    onResult?.(result, harness);
+  }
+  return results;
+}
+
 function defineHarness(spec) {
   const harness = {
     ...spec,
@@ -340,7 +444,7 @@ const claudeCode = defineHarness({
         command("claude", ["plugin", "marketplace", "add", REPOSITORY]),
         command("claude", ["plugin", "install", "orrery@forge-orbit"]),
       ],
-      summary: "Install the Orrery plugin from the forge-orbit marketplace in Claude Code.",
+      summary: "Install the Orrery Integration from the forge-orbit marketplace in Claude Code.",
     });
   },
   async postInstallNotes() {
@@ -368,7 +472,7 @@ const codex = defineHarness({
         command("codex", ["plugin", "marketplace", "add", REPOSITORY]),
         command("codex", ["plugin", "add", "orrery@forge-orbit"]),
       ],
-      summary: "Install the Orrery plugin from this repository's Codex marketplace.",
+      summary: "Install the Orrery Integration from this repository's Codex marketplace.",
     });
   },
   async postInstallNotes() {
@@ -411,7 +515,7 @@ const cursor = defineHarness({
         "Install `orrery@forge-orbit`.",
         "Review and trust the plugin's lifecycle hooks when Cursor prompts.",
       ],
-      summary: "Finish the Orrery plugin install from Cursor's Marketplace UI.",
+      summary: "Finish the Orrery Integration install from Cursor's Marketplace UI.",
     });
   },
   async postInstallNotes() {
@@ -434,7 +538,7 @@ const devin = defineHarness({
   async planInstall(ctx) {
     const source = await ctx.effectiveSource("devin");
     if (source === "bundled") {
-      const bundle = await requireBundle("devin", ctx);
+      const bundle = await ctx.bundleDir("devin");
       if (bundle === null) {
         return errorPlan({ id: "devin", source, message: missingBundle("devin") });
       }
@@ -442,14 +546,14 @@ const devin = defineHarness({
         id: "devin",
         source,
         commands: [command("devin", ["plugins", "install", "--local", bundle])],
-        summary: "Link the local Orrery plugin bundle into Devin.",
+        summary: "Link the local Orrery Integration bundle into Devin.",
       });
     }
     return commandsPlan({
       id: "devin",
       source,
       commands: [command("devin", ["plugins", "install", `${REPOSITORY}#harnesses/devin`])],
-      summary: "Install the Orrery Devin plugin from this repository.",
+      summary: "Install the Orrery Devin Integration from this repository.",
     });
   },
   async postInstallNotes() {
@@ -484,7 +588,7 @@ const devinCloud = defineHarness({
         id: "devin-cloud",
         source: "remote",
         commands: [command("devin", ["plugins", "install", `${REPOSITORY}#harnesses/devin-cloud`])],
-        summary: "Install the Orrery Cloud MCP plugin into Devin.",
+        summary: "Install the Orrery Cloud MCP Integration into Devin.",
       });
     }
     return manualPlan({
@@ -513,7 +617,7 @@ const devinCloud = defineHarness({
 async function bundledOrRemote(ctx, id, bundledPlan, remotePlan) {
   const source = await ctx.effectiveSource(id);
   if (source === "bundled") {
-    const bundle = await requireBundle(id, ctx);
+    const bundle = await ctx.bundleDir(id);
     if (bundle === null) return errorPlan({ id, source, message: missingBundle(id) });
     return bundledPlan(bundle, source);
   }
@@ -536,7 +640,9 @@ const geminiCli = defineHarness({
       (bundle, source) => commandsPlan({
         id: "gemini-cli",
         source,
-        commands: [command("gemini", ["extensions", "install", bundle])],
+        commands: [command("gemini", [
+          "extensions", "install", bundle, "--consent", "--skip-settings",
+        ])],
         summary: "Install the Orrery extension from its standalone root-manifest bundle.",
       }),
       (source) => manualPlan({
@@ -544,7 +650,7 @@ const geminiCli = defineHarness({
         source,
         steps: [
           "Clone or download this repository so harnesses/gemini-cli/gemini-extension.json is available.",
-          "Run `gemini extensions install ./harnesses/gemini-cli` from the clone.",
+          "Run `gemini extensions install ./harnesses/gemini-cli --consent --skip-settings` from the clone.",
           "Run `gemini extensions config orrery` to review the credential settings.",
         ],
         summary: "Gemini CLI needs a clone or release bundle with the manifest at its root.",
@@ -576,7 +682,7 @@ const antigravity = defineHarness({
         id: "antigravity",
         source,
         commands: [command("agy", ["plugin", "install", bundle])],
-        summary: "Install the Orrery plugin from its standalone bundle.",
+        summary: "Install the Orrery Integration from its standalone bundle.",
       }),
       (source) => manualPlan({
         id: "antigravity",
@@ -584,7 +690,7 @@ const antigravity = defineHarness({
         steps: [
           "Clone or download this repository so harnesses/antigravity/plugin.json is available.",
           "Run `agy plugin install ./harnesses/antigravity` from the clone.",
-          "Run `agy plugin list` to confirm the Orrery plugin is loaded.",
+          "Run `agy plugin list` to confirm the Orrery Integration is loaded.",
         ],
         summary: "Antigravity needs a standalone bundle or a clone with the manifest at the plugin root.",
       }),
@@ -592,7 +698,7 @@ const antigravity = defineHarness({
   },
   async postInstallNotes() {
     return [
-      "Run `agy plugin list` to confirm the Orrery plugin is loaded.",
+      "Run `agy plugin list` to confirm the Orrery Integration is loaded.",
       "Antigravity also installs from a standalone release bundle with plugin.json at its root.",
     ];
   },
@@ -646,23 +752,28 @@ const opencode = defineHarness({
     return bundledOrRemote(
       ctx,
       "opencode",
-      (bundle, source) => commandsPlan({
+      (bundle, source) => manualPlan({
         id: "opencode",
         source,
-        commands: [command("opencode", ["plugin", "add", bundle])],
-        summary: "Add the Orrery OpenCode plugin from its standalone bundle.",
+        steps: [
+          "Add the local Orrery bundle to the `plugins` array in `opencode.json` or `opencode.jsonc`:",
+          `  "${bundle}"`,
+          "Use --source remote to install the published npm package with `opencode plugin add @forge-orbit/opencode-orrery` instead.",
+        ],
+        summary: "Add the local Orrery OpenCode Integration to opencode.json.",
       }),
       (source) => commandsPlan({
         id: "opencode",
         source,
         commands: [command("opencode", ["plugin", "add", "@forge-orbit/opencode-orrery"])],
-        summary: "Add the published Orrery OpenCode plugin.",
+        summary: "Add the published Orrery OpenCode Integration.",
       }),
     );
   },
   async postInstallNotes() {
     return [
-      "Restart OpenCode so the plugin and its remote MCP server load.",
+      "Restart OpenCode so the Integration and its remote MCP server load.",
+      "For a local bundle install, add its path to the `plugins` array in opencode.json; remove the entry to uninstall.",
       "Keep credential sources unmixed (ADR 0001); OpenCode plugin options are a third exclusive source.",
     ];
   },
@@ -685,7 +796,7 @@ const hermes = defineHarness({
         id: "hermes",
         source,
         commands: [command("hermes", ["plugins", "install", bundle, "--enable"])],
-        summary: "Install and enable the Orrery Hermes plugin from its standalone bundle.",
+        summary: "Install and enable the Orrery Hermes Integration from its standalone bundle.",
       }),
       (source) => commandsPlan({
         id: "hermes",
@@ -693,7 +804,7 @@ const hermes = defineHarness({
         commands: [command("hermes", [
           "plugins", "install", `${REPOSITORY}/harnesses/hermes`, "--enable",
         ])],
-        summary: "Install and enable the Orrery Hermes plugin from this repository.",
+        summary: "Install and enable the Orrery Hermes Integration from this repository.",
       }),
     );
   },
