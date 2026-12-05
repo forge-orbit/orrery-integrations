@@ -33,7 +33,33 @@ const BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
-const ALL_INTEGRATIONS = [...BRIDGE_INTEGRATIONS, "devin-cloud"].toSorted();
+const IN_PROCESS_INTEGRATIONS = {
+  opencode: {
+    name: "@forge-orbit/opencode-orrery",
+    type: "module",
+    entry: "src/index.mjs",
+    types: "src/index.d.ts",
+    test: "src/index.test.mjs",
+    peerDependencies: { "@opencode/plugin": "*" },
+  },
+  pi: {
+    name: "@forge-orbit/pi-orrery",
+    type: "module",
+    entry: "src/index.mjs",
+    types: "src/index.d.ts",
+    test: "src/index.test.mjs",
+    peerDependencies: {
+      "@earendil-works/pi-coding-agent": "*",
+      typebox: "*",
+    },
+    pi: { extensions: ["./src/index.mjs"] },
+  },
+};
+const ALL_INTEGRATIONS = [
+  ...BRIDGE_INTEGRATIONS,
+  "devin-cloud",
+  ...Object.keys(IN_PROCESS_INTEGRATIONS),
+].toSorted();
 const MANIFEST_FILES = {
   antigravity: "plugin.json",
   "claude-code": ".claude-plugin/plugin.json",
@@ -398,9 +424,14 @@ test("release packaging stages, archives, and runs every Integration outside the
   const release = await packageRelease({ outDir });
   const repoVersion = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8")).version;
 
-  await t.test("stages all seven Integrations and writes matching checksums", async () => {
+  await t.test("stages every Integration and writes matching checksums", async () => {
+    const expectedInProcess = Object.keys(IN_PROCESS_INTEGRATIONS).toSorted();
     assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
     assert.deepEqual(release.bridges, BRIDGE_INTEGRATIONS);
+    assert.deepEqual(release.inProcess, expectedInProcess);
+    for (const id of expectedInProcess) {
+      assert.equal(release.kinds[id], "in-process", `${id} must be classified in-process`);
+    }
     assert.equal(release.version, repoVersion);
 
     const sums = parseChecksums(await readFile(join(outDir, "SHA256SUMS"), "utf8"));
@@ -509,6 +540,35 @@ test("release packaging stages, archives, and runs every Integration outside the
 
       const readme = await readFile(join(bundleDir, "README.md"), "utf8");
       assert.ok(readme.trim().length > 0, `${id} staged README.md is empty`);
+    }
+
+    for (const [id, expected] of Object.entries(IN_PROCESS_INTEGRATIONS)) {
+      const bundleDir = join(outDir, "bundles", id);
+      const manifest = JSON.parse(await readFile(join(bundleDir, "package.json"), "utf8"));
+      assert.equal(manifest.name, expected.name, `${id} package name`);
+      assert.equal(manifest.version, repoVersion, `${id} package version`);
+      assert.equal(manifest.type, expected.type);
+      assert.deepEqual(manifest.peerDependencies, expected.peerDependencies);
+      if (expected.pi !== undefined) assert.deepEqual(manifest.pi, expected.pi);
+      assert.equal(Object.hasOwn(manifest, "dependencies"), false);
+
+      for (const asset of [
+        expected.entry,
+        expected.types,
+        ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+        "README.md",
+      ]) {
+        assert.ok(existsSync(join(bundleDir, asset)), `${id} is missing ${asset}`);
+      }
+      assert.ok(!existsSync(join(bundleDir, expected.test)),
+        `the ${id} unit tests must never be staged`);
+      for (const name of IN_PROCESS_SHARED_MODULES) {
+        assert.deepEqual(
+          await readFile(join(bundleDir, "src", "shared", name)),
+          await readFile(join(REPO_ROOT, "shared", name)),
+          `the staged ${id} shared core drifted at ${name}`,
+        );
+      }
     }
   });
 
