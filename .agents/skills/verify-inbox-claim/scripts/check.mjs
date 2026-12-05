@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SKILL_SCRIPTS = dirname(fileURLToPath(import.meta.url));
+const PYTHON_ADAPTER = resolve(SKILL_SCRIPTS, "python-adapter.py");
 
 const placements = ["before question read", "before claim inspection", "before renewal", "after renewal"];
 const schedules = [
@@ -116,11 +117,26 @@ async function check(adapter) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const inProcess = basename(adapter) === "inbox-wait.mjs";
+  const python = basename(adapter) === "wait_tool.py";
   const command = inProcess
     ? [resolve(SKILL_SCRIPTS, "in-process-adapter.mjs"), resolve(adapter)]
-    : [resolve(adapter)];
-  const child = spawn(process.execPath, command, {
-    env: { ORRERY_URL: `http://127.0.0.1:${server.address().port}`, ORRERY_API_KEY: "bounded-check-key" },
+    : python
+      ? [PYTHON_ADAPTER, resolve(adapter)]
+      : [resolve(adapter)];
+  const childEnv = {
+    ORRERY_URL: `http://127.0.0.1:${server.address().port}`,
+    ORRERY_API_KEY: "bounded-check-key",
+  };
+  if (python) {
+    // Python itself only needs the executable search path; never inherit
+    // ambient ORRERY_* variables from a developer shell.
+    if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
+    if (process.env.SYSTEMROOT !== undefined) childEnv.SYSTEMROOT = process.env.SYSTEMROOT;
+  }
+  const pythonExecutable = process.env.PYTHON
+    ?? (process.platform === "win32" ? "python" : "python3");
+  const child = spawn(python ? pythonExecutable : process.execPath, command, {
+    env: childEnv,
     stdio: ["pipe", "pipe", "inherit"],
     signal: AbortSignal.timeout(30_000),
   });
@@ -187,6 +203,8 @@ function discoverAdapters() {
     if (existsSync(resolve(bundled))) found.add(bundled);
     const inProcess = join("harnesses", entry.name, "src", "shared", "inbox-wait.mjs");
     if (existsSync(resolve(inProcess))) found.add(inProcess);
+    const python = join("harnesses", entry.name, "wait_tool.py");
+    if (existsSync(resolve(python))) found.add(python);
   }
   const shared = join("shared", "inbox-wait.mjs");
   if (existsSync(resolve(shared))) found.add(shared);

@@ -21,6 +21,8 @@ import {
   IN_PROCESS_SHARED_MODULES,
   SHARED_MODULES,
   inProcessIntegrations,
+  jsInProcessIntegrations,
+  pythonInProcessIntegrations,
   syncShared,
 } from "./sync-shared.mjs";
 
@@ -55,10 +57,15 @@ const IN_PROCESS_INTEGRATIONS = {
     pi: { extensions: ["./src/index.mjs"] },
   },
 };
+const PYTHON_IN_PROCESS_INTEGRATIONS = ["hermes"];
+const ALL_IN_PROCESS_INTEGRATIONS = [
+  ...Object.keys(IN_PROCESS_INTEGRATIONS),
+  ...PYTHON_IN_PROCESS_INTEGRATIONS,
+].toSorted();
 const ALL_INTEGRATIONS = [
   ...BRIDGE_INTEGRATIONS,
   "devin-cloud",
-  ...Object.keys(IN_PROCESS_INTEGRATIONS),
+  ...ALL_IN_PROCESS_INTEGRATIONS,
 ].toSorted();
 const MANIFEST_FILES = {
   antigravity: "plugin.json",
@@ -371,6 +378,33 @@ async function writeInProcessFixtureRepo(t, {
   return root;
 }
 
+/** A disposable Python In-Process Integration fixture with tests and bytecode caches. */
+async function writePythonInProcessFixtureRepo(t) {
+  const root = await mkdtemp(join(tmpdir(), "orrery-release-python-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "shared"), { recursive: true });
+  for (const name of SHARED_MODULES) {
+    await writeFile(join(root, "shared", name), `// canonical ${name}\n`);
+  }
+  await writeFile(join(root, "package.json"),
+    `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
+
+  const fixtureRoot = join(root, "harnesses", "hermes-fixture");
+  await mkdir(join(fixtureRoot, "tests"), { recursive: true });
+  await mkdir(join(fixtureRoot, "__pycache__"), { recursive: true });
+  await writeFile(join(fixtureRoot, "plugin.yaml"),
+    "name: orrery\nversion: 9.9.9\ndescription: fixture\nlicense: MIT\n");
+  await writeFile(join(fixtureRoot, "__init__.py"),
+    '"""Fixture."""\nfrom .hooks import install\n\n\ndef register(ctx):\n    install(ctx)\n');
+  await writeFile(join(fixtureRoot, "hooks.py"),
+    '"""Fixture hooks."""\n\n\ndef install(ctx):\n    return ctx\n');
+  await writeFile(join(fixtureRoot, "tests", "test_fixture.py"), "def test_ok():\n    assert True\n");
+  await writeFile(join(fixtureRoot, "__pycache__", "hooks.cpython-312.pyc"), "bytecode");
+  await writeFile(join(fixtureRoot, "hooks.pyc"), "bytecode");
+  await writeFile(join(fixtureRoot, "README.md"), "# Fixture\n");
+  return root;
+}
+
 /** A disposable repo with one Integration of each runtime model. */
 async function writeMixedFixtureRepo(t) {
   const root = await mkdtemp(join(tmpdir(), "orrery-release-mixed-"));
@@ -425,7 +459,7 @@ test("release packaging stages, archives, and runs every Integration outside the
   const repoVersion = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8")).version;
 
   await t.test("stages every Integration and writes matching checksums", async () => {
-    const expectedInProcess = Object.keys(IN_PROCESS_INTEGRATIONS).toSorted();
+    const expectedInProcess = ALL_IN_PROCESS_INTEGRATIONS;
     assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
     assert.deepEqual(release.bridges, BRIDGE_INTEGRATIONS);
     assert.deepEqual(release.inProcess, expectedInProcess);
@@ -455,6 +489,9 @@ test("release packaging stages, archives, and runs every Integration outside the
     for (const file of staged) {
       assert.ok(!file.endsWith(".test.mjs"), `test file staged: ${file}`);
       assert.ok(!file.endsWith(".DS_Store"), `scaffolding staged: ${file}`);
+      assert.ok(!file.endsWith(".pyc"), `bytecode staged: ${file}`);
+      assert.ok(!file.includes(`${sep}tests${sep}`), `Python tests staged: ${file}`);
+      assert.ok(!file.includes(`${sep}__pycache__${sep}`), `bytecode cache staged: ${file}`);
       const contents = await readFile(file);
       if (contents.includes(0)) continue;
       const text = contents.toString("utf8");
@@ -469,6 +506,9 @@ test("release packaging stages, archives, and runs every Integration outside the
       for (const entry of entries) {
         assert.ok(!entry.path.endsWith(".test.mjs"), `${id} archive contains ${entry.path}`);
         assert.ok(!entry.path.endsWith(".DS_Store"), `${id} archive contains ${entry.path}`);
+        assert.ok(!entry.path.endsWith(".pyc"), `${id} archive contains ${entry.path}`);
+        assert.ok(!entry.path.split("/").includes("tests"), `${id} archive contains ${entry.path}`);
+        assert.ok(!entry.path.split("/").includes("__pycache__"), `${id} archive contains ${entry.path}`);
       }
     }
   });
@@ -568,6 +608,32 @@ test("release packaging stages, archives, and runs every Integration outside the
           await readFile(join(REPO_ROOT, "shared", name)),
           `the staged ${id} shared core drifted at ${name}`,
         );
+      }
+    }
+
+    for (const id of PYTHON_IN_PROCESS_INTEGRATIONS) {
+      const bundleDir = join(outDir, "bundles", id);
+      for (const asset of [
+        "plugin.yaml",
+        "pyproject.toml",
+        "__init__.py",
+        "credentials.py",
+        "hooks.py",
+        "wait_tool.py",
+        "setup_cli.py",
+        "README.md",
+      ]) {
+        assert.ok(existsSync(join(bundleDir, asset)), `${id} is missing ${asset}`);
+      }
+      const manifest = await readFile(join(bundleDir, "plugin.yaml"), "utf8");
+      assert.match(manifest, /^name: orrery$/m);
+      assert.match(manifest, new RegExp(`^version: ${repoVersion.replaceAll(".", "\\.")}$`, "m"));
+      const pyproject = await readFile(join(bundleDir, "pyproject.toml"), "utf8");
+      assert.match(pyproject, /^dependencies = \[\]$/m);
+      assert.ok(!existsSync(join(bundleDir, "tests")), `${id} tests must never be staged`);
+      assert.ok(!existsSync(join(bundleDir, "__pycache__")), `${id} caches must never be staged`);
+      for (const file of await walkFiles(bundleDir)) {
+        assert.ok(!file.endsWith(".pyc"), `${id} staged bytecode: ${file}`);
       }
     }
   });
@@ -744,6 +810,7 @@ test("an In-Process Integration is discovered, synced, parity-checked, and stage
   const root = await writeInProcessFixtureRepo(t, { executable: true, shared: false });
   const discovered = await inProcessIntegrations(join(root, "harnesses"));
   assert.deepEqual(discovered, ["pi-fixture"]);
+  assert.deepEqual(await jsInProcessIntegrations(join(root, "harnesses")), ["pi-fixture"]);
 
   const written = await syncShared({ rootDir: root });
   assert.deepEqual(written, IN_PROCESS_SHARED_MODULES.map((name) => `harnesses/pi-fixture/src/shared/${name}`));
@@ -780,6 +847,47 @@ test("an In-Process Integration is discovered, synced, parity-checked, and stage
   assert.ok(archived.includes("package.json"));
   assert.ok(archived.includes("src/shared/inbox-wait.mjs"));
   assert.ok(!archived.includes("src/index.test.mjs"), "in-process tests must never be archived");
+});
+
+test("a Python In-Process Integration is discovered, classified, and staged without tests or caches", async (t) => {
+  const root = await writePythonInProcessFixtureRepo(t);
+  const harnessesDir = join(root, "harnesses");
+  assert.deepEqual(await inProcessIntegrations(harnessesDir), ["hermes-fixture"]);
+  assert.deepEqual(await jsInProcessIntegrations(harnessesDir), []);
+  assert.deepEqual(await pythonInProcessIntegrations(harnessesDir), ["hermes-fixture"]);
+
+  const before = await readFile(join(harnessesDir, "hermes-fixture", "__init__.py"));
+  const written = await syncShared({ rootDir: root });
+  assert.deepEqual(written, [], "a Python Integration must never receive JS shared copies");
+  assert.deepEqual(
+    await readFile(join(harnessesDir, "hermes-fixture", "__init__.py")),
+    before,
+  );
+
+  const outDir = await absentOutput(t, "orrery-release-python-out-");
+  const release = await packageRelease({ root, outDir });
+  assert.deepEqual(release.integrations, ["hermes-fixture"]);
+  assert.deepEqual(release.bridges, []);
+  assert.deepEqual(release.inProcess, ["hermes-fixture"]);
+  assert.equal(release.kinds["hermes-fixture"], "in-process");
+
+  const bundleDir = join(outDir, "bundles", "hermes-fixture");
+  const staged = (await walkFiles(bundleDir)).map((file) =>
+    relative(bundleDir, file).split(sep).join("/"));
+  for (const expected of ["plugin.yaml", "__init__.py", "hooks.py", "README.md"]) {
+    assert.ok(staged.includes(expected), `${expected} was not staged`);
+  }
+  for (const forbidden of ["tests/test_fixture.py", "__pycache__/hooks.cpython-312.pyc", "hooks.pyc"]) {
+    assert.ok(!staged.includes(forbidden), `${forbidden} was staged`);
+  }
+
+  const archived = parseTar(gunzipSync(await readFile(release.archives[0].path)))
+    .map(({ path }) => path);
+  assert.ok(archived.includes("plugin.yaml"));
+  assert.ok(archived.includes("__init__.py"));
+  for (const forbidden of ["tests/test_fixture.py", "__pycache__/hooks.cpython-312.pyc", "hooks.pyc"]) {
+    assert.ok(!archived.includes(forbidden), `${forbidden} was archived`);
+  }
 });
 
 test("the packager refuses a drifted In-Process shared core before staging", async (t) => {

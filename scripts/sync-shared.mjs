@@ -1,8 +1,10 @@
 // Copy the canonical shared runtime modules verbatim into every Integration.
 //
 // Bridge Integrations receive all four zero-dependency modules in their
-// standalone `scripts/` directory. In-Process Integrations receive the three
-// modules their native code imports in `src/shared/`. Each `harnesses/<id>/`
+// standalone `scripts/` directory. JS In-Process Integrations receive the three
+// modules their native code imports in `src/shared/`. Python In-Process
+// Integrations keep their own standard-library runtime and are never synced.
+// Each `harnesses/<id>/`
 // directory is installed standalone on a user's machine, so it cannot import
 // `../../shared/...` at run time (ADR 0002 and ADR 0004). This script is the
 // single sync step; `npm test` enforces byte-for-byte parity afterwards.
@@ -52,10 +54,11 @@ export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
 }
 
 /**
- * True when `harnesses/<id>` is a standalone package with a `package.json` and
- * a `src/` directory, and no `scripts/report-hook.mjs` bridge entrypoint.
+ * True when `harnesses/<id>` is a JavaScript/TypeScript in-process package with
+ * a `package.json` and a `src/` directory, and no `scripts/report-hook.mjs`
+ * bridge entrypoint.
  */
-export async function isInProcessIntegration(harnessesDir, id) {
+export async function isJsInProcessIntegration(harnessesDir, id) {
   const directory = join(harnessesDir, id);
   const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
   if (!files.some((file) => file.isFile() && file.name === "package.json")) return false;
@@ -64,17 +67,59 @@ export async function isInProcessIntegration(harnessesDir, id) {
 }
 
 /**
- * Every `harnesses/<id>` In-Process Integration. Pass `harnessesDir` to inspect
- * a fixture tree.
+ * True when `harnesses/<id>` is a Python in-process package with a
+ * `plugin.yaml` and an `__init__.py`, and no `scripts/report-hook.mjs`
+ * bridge entrypoint. Python packages have no `src/shared/` copy to sync.
  */
-export async function inProcessIntegrations(harnessesDir = HARNESSES_DIR) {
+export async function isPythonInProcessIntegration(harnessesDir, id) {
+  const directory = join(harnessesDir, id);
+  const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  const has = (name) => files.some((file) => file.isFile() && file.name === name);
+  if (!has("plugin.yaml") || !has("__init__.py")) return false;
+  return !(await isBridgeIntegration(harnessesDir, id));
+}
+
+/** True when `harnesses/<id>` is an In-Process Integration of either language. */
+export async function isInProcessIntegration(harnessesDir, id) {
+  return (await isJsInProcessIntegration(harnessesDir, id))
+    || (await isPythonInProcessIntegration(harnessesDir, id));
+}
+
+/**
+ * Every JavaScript/TypeScript `harnesses/<id>` In-Process Integration. These
+ * receive the three synced modules in `src/shared/`.
+ */
+export async function jsInProcessIntegrations(harnessesDir = HARNESSES_DIR) {
   const entries = await readdir(harnessesDir, { withFileTypes: true });
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (await isInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
+    if (await isJsInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
   }
   return ids.toSorted();
+}
+
+/** Every Python `harnesses/<id>` In-Process Integration (for example Hermes). */
+export async function pythonInProcessIntegrations(harnessesDir = HARNESSES_DIR) {
+  const entries = await readdir(harnessesDir, { withFileTypes: true });
+  const ids = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (await isPythonInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
+  }
+  return ids.toSorted();
+}
+
+/**
+ * Every `harnesses/<id>` In-Process Integration, regardless of language. Pass
+ * `harnessesDir` to inspect a fixture tree.
+ */
+export async function inProcessIntegrations(harnessesDir = HARNESSES_DIR) {
+  const ids = new Set([
+    ...await jsInProcessIntegrations(harnessesDir),
+    ...await pythonInProcessIntegrations(harnessesDir),
+  ]);
+  return [...ids].toSorted();
 }
 
 async function copyModules({ rootDir, sharedDir, target, modules, written }) {
@@ -108,7 +153,7 @@ export async function syncShared({
       written,
     });
   }
-  for (const id of await inProcessIntegrations(harnessesDir)) {
+  for (const id of await jsInProcessIntegrations(harnessesDir)) {
     await copyModules({
       rootDir,
       sharedDir,
@@ -122,11 +167,17 @@ export async function syncShared({
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const bridges = await bridgeIntegrations();
-  const inProcess = await inProcessIntegrations();
+  const jsInProcess = await jsInProcessIntegrations();
+  const pythonInProcess = await pythonInProcessIntegrations();
   const written = await syncShared();
   for (const path of written) console.log(`synced ${path}`);
   console.log(
     `${written.length} files synced across ${bridges.length} Bridge Integrations`
-      + ` and ${inProcess.length} In-Process Integrations.`,
+      + ` and ${jsInProcess.length} JS In-Process Integrations.`,
   );
+  if (pythonInProcess.length > 0) {
+    console.log(
+      `Python In-Process Integrations keep their own stdlib runtime: ${pythonInProcess.join(", ")}.`,
+    );
+  }
 }
