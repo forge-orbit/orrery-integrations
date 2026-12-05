@@ -1,6 +1,6 @@
 {
   "name": "@forge-orbit/orrery-integrations-monorepo",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Installable agent harness plugins and integrations for Orrery.",

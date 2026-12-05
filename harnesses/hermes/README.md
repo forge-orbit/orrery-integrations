@@ -9,21 +9,17 @@ Requires Python 3.10+ and **no third-party packages** at runtime. Hermes loads t
 Hermes plugins are global/profile-scoped: they live under `~/.hermes/plugins/` (or the active profile's plugin directory) and are **disabled by default**. Hermes does not load project-local `.hermes/plugins/` directories.
 
 ```sh
-hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable
+hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable --yes-deps
 ```
 
-The repository supports monorepo subdirectory installs. For a reproducible install, pin a full 40-character commit SHA:
+The repository supports monorepo subdirectory installs (`--yes-deps` avoids an interactive prompt caused by `pyproject.toml`, even though this package has zero runtime dependencies). For a reproducible install, pin a full 40-character commit SHA:
 
 ```sh
 hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes \
-  --ref 0123456789abcdef0123456789abcdef01234567 --enable
+  --ref 0123456789abcdef0123456789abcdef01234567 --enable --yes-deps
 ```
 
-From a local checkout:
-
-```sh
-hermes plugins install ./harnesses/hermes --enable
-```
+For an offline/local checkout, copy `./harnesses/hermes` into `~/.hermes/plugins/orrery` and enable it (`hermes plugins enable orrery`), because `hermes plugins install` parses bare filesystem paths as GitHub `owner/repo` shorthand.
 
 Validate the package before installing:
 

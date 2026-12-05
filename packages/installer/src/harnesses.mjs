@@ -1,7 +1,7 @@
 // Harness adapter registry for the installer.
 //
 // Every one of the ten Integrations exposes the same shape:
-// `{ id, name, kind, detect, planInstall, install, postInstallNotes }`.
+// `{ id, name, kind, detect, planInstall, install, planUninstall, uninstall, postInstallNotes }`.
 // Installation always delegates to the Harness's native CLI (or a clearly
 // documented manual Marketplace step); the installer never edits a Harness's
 // internal plugin or config files.
@@ -315,13 +315,14 @@ function summaryOfPlan(plan) {
  *   dryRun?: boolean, plan?: object,
  * }>>}
  */
-export async function installHarnesses({
+async function runHarnessPlans({
+  action,
   selected,
   context,
   dryRun = false,
   onStart = null,
   onResult = null,
-} = {}) {
+}) {
   const results = [];
   for (const id of selected) {
     const harness = getHarness(id);
@@ -344,7 +345,9 @@ export async function installHarnesses({
     if (dryRun) {
       let plan;
       try {
-        plan = await harness.planInstall(context);
+        plan = action === "uninstall"
+          ? await harness.planUninstall(context)
+          : await harness.planInstall(context);
       } catch (error) {
         const result = {
           id,
@@ -361,7 +364,7 @@ export async function installHarnesses({
         continue;
       }
       let notes = [];
-      if (plan.mode !== "error") {
+      if (action === "install" && plan.mode !== "error") {
         try {
           notes = await harness.postInstallNotes(context);
         } catch {
@@ -384,18 +387,20 @@ export async function installHarnesses({
       continue;
     }
 
-    let installed;
+    let outcome;
     try {
-      installed = await harness.install(context);
+      outcome = action === "uninstall"
+        ? await harness.uninstall(context)
+        : await harness.install(context);
     } catch (error) {
-      installed = {
+      outcome = {
         ok: false,
         manual: false,
         message: redact(error?.message ?? `${harness.name} failed.`),
       };
     }
     let notes = [];
-    if (installed.ok) {
+    if (action === "install" && outcome.ok) {
       try {
         notes = await harness.postInstallNotes(context);
       } catch {
@@ -404,11 +409,11 @@ export async function installHarnesses({
     }
     const result = {
       id,
-      ok: installed.ok === true,
-      manual: installed.manual === true,
-      message: installed.message ?? null,
-      commands: installed.commands ?? [],
-      steps: installed.steps ?? [],
+      ok: outcome.ok === true,
+      manual: outcome.manual === true,
+      message: outcome.message ?? null,
+      commands: outcome.commands ?? [],
+      steps: outcome.steps ?? [],
       notes,
     };
     results.push(result);
@@ -417,11 +422,22 @@ export async function installHarnesses({
   return results;
 }
 
+export async function installHarnesses(params = {}) {
+  return runHarnessPlans({ action: "install", ...params });
+}
+
+export async function uninstallHarnesses(params = {}) {
+  return runHarnessPlans({ action: "uninstall", ...params });
+}
+
 function defineHarness(spec) {
   const harness = {
     ...spec,
     async install(ctx) {
       return installPlan(await harness.planInstall(ctx), ctx);
+    },
+    async uninstall(ctx) {
+      return installPlan(await harness.planUninstall(ctx), ctx);
     },
   };
   return Object.freeze(harness);
@@ -445,6 +461,14 @@ const claudeCode = defineHarness({
         command("claude", ["plugin", "install", "orrery@forge-orbit"]),
       ],
       summary: "Install the Orrery Integration from the forge-orbit marketplace in Claude Code.",
+    });
+  },
+  async planUninstall() {
+    return commandsPlan({
+      id: "claude-code",
+      source: "native",
+      commands: [command("claude", ["plugin", "uninstall", "orrery@forge-orbit"])],
+      summary: "Uninstall the Orrery Integration from Claude Code.",
     });
   },
   async postInstallNotes() {
@@ -473,6 +497,14 @@ const codex = defineHarness({
         command("codex", ["plugin", "add", "orrery@forge-orbit"]),
       ],
       summary: "Install the Orrery Integration from this repository's Codex marketplace.",
+    });
+  },
+  async planUninstall() {
+    return commandsPlan({
+      id: "codex",
+      source: "native",
+      commands: [command("codex", ["plugin", "remove", "orrery@forge-orbit"])],
+      summary: "Remove the Orrery Integration from Codex CLI.",
     });
   },
   async postInstallNotes() {
@@ -518,6 +550,17 @@ const cursor = defineHarness({
       summary: "Finish the Orrery Integration install from Cursor's Marketplace UI.",
     });
   },
+  async planUninstall() {
+    return manualPlan({
+      id: "cursor",
+      source: "native",
+      steps: [
+        "Open Cursor → Customize → Plugins.",
+        "Select `orrery@forge-orbit` and click Uninstall.",
+      ],
+      summary: "Uninstall the Orrery Integration from Cursor's Plugins UI.",
+    });
+  },
   async postInstallNotes() {
     return [
       "Cursor has no supported non-interactive plugin install, so finish the Marketplace steps above.",
@@ -554,6 +597,14 @@ const devin = defineHarness({
       source,
       commands: [command("devin", ["plugins", "install", `${REPOSITORY}#harnesses/devin`])],
       summary: "Install the Orrery Devin Integration from this repository.",
+    });
+  },
+  async planUninstall() {
+    return commandsPlan({
+      id: "devin",
+      source: "native",
+      commands: [command("devin", ["plugins", "remove", "orrery", "--yes"])],
+      summary: "Remove the Orrery Integration from Devin.",
     });
   },
   async postInstallNotes() {
@@ -601,6 +652,26 @@ const devinCloud = defineHarness({
         "The remote MCP endpoint is `${ORRERY_URL}/mcp`; the Authorization header is `Bearer ${ORRERY_TOKEN}`.",
       ],
       summary: "Finish the Devin Cloud plugin and Connect-sheet setup in the Customize UI.",
+    });
+  },
+  async planUninstall(ctx) {
+    const cli = await ctx.which("devin");
+    if (cli !== null && cli !== undefined) {
+      return commandsPlan({
+        id: "devin-cloud",
+        source: "remote",
+        commands: [command("devin", ["plugins", "remove", "orrery-cloud", "--yes"])],
+        summary: "Remove the Orrery Cloud MCP Integration from Devin.",
+      });
+    }
+    return manualPlan({
+      id: "devin-cloud",
+      source: "remote",
+      steps: [
+        "Open Devin Customize → Plugins.",
+        "Select `orrery-cloud` and remove the plugin.",
+      ],
+      summary: "Remove the Orrery Cloud plugin from Devin Customize.",
     });
   },
   async postInstallNotes() {
@@ -657,6 +728,14 @@ const geminiCli = defineHarness({
       }),
     );
   },
+  async planUninstall() {
+    return commandsPlan({
+      id: "gemini-cli",
+      source: "native",
+      commands: [command("gemini", ["extensions", "uninstall", "orrery"])],
+      summary: "Uninstall the Orrery extension from Gemini CLI.",
+    });
+  },
   async postInstallNotes() {
     return [
       "Gemini CLI rejects a subdirectory of a Git URL; use a clone, release archive, or root-manifest mirror.",
@@ -696,6 +775,14 @@ const antigravity = defineHarness({
       }),
     );
   },
+  async planUninstall() {
+    return commandsPlan({
+      id: "antigravity",
+      source: "native",
+      commands: [command("agy", ["plugin", "uninstall", "orrery"])],
+      summary: "Uninstall the Orrery Integration from Google Antigravity.",
+    });
+  },
   async postInstallNotes() {
     return [
       "Run `agy plugin list` to confirm the Orrery Integration is loaded.",
@@ -728,6 +815,24 @@ const pi = defineHarness({
         source,
         commands: [command("pi", ["install", "npm:@forge-orbit/pi-orrery"])],
         summary: "Install the published Orrery Pi package.",
+      }),
+    );
+  },
+  async planUninstall(ctx) {
+    return bundledOrRemote(
+      ctx,
+      "pi",
+      (bundle, source) => commandsPlan({
+        id: "pi",
+        source,
+        commands: [command("pi", ["remove", bundle])],
+        summary: "Remove the bundled Orrery Pi package.",
+      }),
+      (source) => commandsPlan({
+        id: "pi",
+        source,
+        commands: [command("pi", ["remove", "npm:@forge-orbit/pi-orrery"])],
+        summary: "Remove the published Orrery Pi package.",
       }),
     );
   },
@@ -770,6 +875,28 @@ const opencode = defineHarness({
       }),
     );
   },
+  async planUninstall(ctx) {
+    return bundledOrRemote(
+      ctx,
+      "opencode",
+      (bundle, source) => manualPlan({
+        id: "opencode",
+        source,
+        steps: [
+          "Remove the Orrery bundle entry from the `plugins` array in `opencode.json` or `opencode.jsonc`:",
+          `  "${bundle}"`,
+          "If installed via npm, run `opencode plugin remove @forge-orbit/opencode-orrery` (or pass --source remote).",
+        ],
+        summary: "Remove the local Orrery OpenCode Integration from opencode.json.",
+      }),
+      (source) => commandsPlan({
+        id: "opencode",
+        source,
+        commands: [command("opencode", ["plugin", "remove", "@forge-orbit/opencode-orrery"])],
+        summary: "Remove the published Orrery OpenCode Integration.",
+      }),
+    );
+  },
   async postInstallNotes() {
     return [
       "Restart OpenCode so the Integration and its remote MCP server load.",
@@ -788,25 +915,27 @@ const hermes = defineHarness({
     return { id: this.id, name: this.name, kind: this.kind, detected: found.length > 0,
       detail: binaryDetail(found, ["hermes"]), binaries: found };
   },
-  async planInstall(ctx) {
-    return bundledOrRemote(
-      ctx,
-      "hermes",
-      (bundle, source) => commandsPlan({
-        id: "hermes",
-        source,
-        commands: [command("hermes", ["plugins", "install", bundle, "--enable"])],
-        summary: "Install and enable the Orrery Hermes Integration from its standalone bundle.",
-      }),
-      (source) => commandsPlan({
-        id: "hermes",
-        source,
-        commands: [command("hermes", [
-          "plugins", "install", `${REPOSITORY}/harnesses/hermes`, "--enable",
-        ])],
-        summary: "Install and enable the Orrery Hermes Integration from this repository.",
-      }),
-    );
+  async planInstall() {
+    // `hermes plugins install` interprets local filesystem paths as GitHub
+    // `owner/repo` shorthand and prompts on `pyproject.toml` unless `--yes-deps`
+    // is passed. Always install from the canonical GitHub subdirectory with
+    // `--enable --yes-deps`.
+    return commandsPlan({
+      id: "hermes",
+      source: "remote",
+      commands: [command("hermes", [
+        "plugins", "install", `${REPOSITORY}/harnesses/hermes`, "--enable", "--yes-deps",
+      ])],
+      summary: "Install and enable the Orrery Hermes Integration from this repository.",
+    });
+  },
+  async planUninstall() {
+    return commandsPlan({
+      id: "hermes",
+      source: "native",
+      commands: [command("hermes", ["plugins", "remove", "orrery"])],
+      summary: "Remove the Orrery Integration from Hermes Agent.",
+    });
   },
   async postInstallNotes() {
     return [

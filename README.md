@@ -14,10 +14,13 @@ npx @forge-orbit/orrery-integrations
 
 The interactive TUI detects installed Harnesses on `PATH`, installs the selected Orrery Integrations through each Harness's native CLI, writes `~/.config/orrery/config.json` plus a `0600` `agent.key` (`%APPDATA%\orrery` on Windows), and verifies `/mcp` connectivity. It never prints a raw key and warns if ambient `ORRERY_*` variables override `config.json`.
 
-You can also invoke the `orrery-install` alias or run non-interactively:
+You can also add/remove Integrations, change your Orrery server URL, or rotate your API key directly from the CLI (or via the interactive TUI action menu once configured):
 
 ```sh
-npx --package @forge-orbit/orrery-integrations orrery-install
+npx @forge-orbit/orrery-integrations add claude-code hermes
+npx @forge-orbit/orrery-integrations remove hermes codex
+npx @forge-orbit/orrery-integrations set-url https://new-orrery.example.com
+npx @forge-orbit/orrery-integrations config --key-env ORRERY_API_KEY
 npx @forge-orbit/orrery-integrations --list
 npx @forge-orbit/orrery-integrations --harness claude-code,codex --dry-run
 
@@ -218,7 +221,7 @@ See [`harnesses/opencode/README.md`](harnesses/opencode/README.md).
 ### Hermes Agent
 
 ```sh
-hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable
+hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable --yes-deps
 hermes orrery setup
 ```
 
