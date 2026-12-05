@@ -564,7 +564,10 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
       ["pi", "install", join(packageRoot, "bundles", "pi")],
     ],
     hermes: [
-      ["hermes", "plugins", "install", join(packageRoot, "bundles", "hermes"), "--enable"],
+      [
+        "hermes", "plugins", "install", `${REPOSITORY}/harnesses/hermes`,
+        "--enable", "--yes-deps",
+      ],
     ],
   };
 
@@ -638,7 +641,8 @@ test("all ten Harness adapters detect, plan, install, and explain next steps", a
       pi: ["pi", "install", "npm:@forge-orbit/pi-orrery"],
       opencode: ["opencode", "plugin", "add", "@forge-orbit/opencode-orrery"],
       hermes: [
-        "hermes", "plugins", "install", `${REPOSITORY}/harnesses/hermes`, "--enable",
+        "hermes", "plugins", "install", `${REPOSITORY}/harnesses/hermes`,
+        "--enable", "--yes-deps",
       ],
       devin: ["devin", "plugins", "install", `${REPOSITORY}#harnesses/devin`],
     };
@@ -1155,5 +1159,229 @@ test("the interactive TUI pre-selects detections, reuses config, and cancels cle
     ].join("\n");
     assert.ok(!rendered.includes(freshSecret));
     assert.ok(!JSON.stringify(summary).includes(freshSecret));
+  });
+});
+
+test("subcommands add, remove, set-url, and config streamline ongoing management", async (t) => {
+  await t.test("parseArgs supports add/install, remove/uninstall, set-url, and config", () => {
+    const added = parseArgs(["add", "claude-code", "hermes", "--dry-run"]);
+    assert.equal(added.ok, true);
+    assert.equal(added.options.command, "install");
+    assert.deepEqual(added.options.harnesses, ["claude-code", "hermes"]);
+
+    const removed = parseArgs(["uninstall", "hermes,codex", "--yes"]);
+    assert.equal(removed.ok, true);
+    assert.equal(removed.options.command, "remove");
+    assert.deepEqual(removed.options.harnesses, ["hermes", "codex"]);
+
+    const setUrl = parseArgs(["set-url", "https://new.orrery.example.com"]);
+    assert.equal(setUrl.ok, true);
+    assert.equal(setUrl.options.command, "set-url");
+    assert.equal(setUrl.options.url, "https://new.orrery.example.com");
+
+    const missingUrl = parseArgs(["set-url"]);
+    assert.equal(missingUrl.ok, false);
+
+    const badHarness = parseArgs(["remove", "not-a-harness"]);
+    assert.equal(badHarness.ok, false);
+  });
+
+  await t.test("all ten Harness adapters plan clean native or manual uninstalls", async () => {
+    const dir = await tempDir(t, "orrery-installer-uninstall-");
+    const packageRoot = join(dir, "installer");
+    for (const id of HARNESS_IDS) {
+      await mkdir(join(packageRoot, "bundles", id), { recursive: true });
+    }
+    const bundledCtx = await makeContext({
+      detected: HARNESS_IDS,
+      packageRoot,
+      repoRoot: join(dir, "missing"),
+    });
+    const expectedBundled = {
+      "claude-code": ["claude", "plugin", "uninstall", "orrery@forge-orbit"],
+      codex: ["codex", "plugin", "remove", "orrery@forge-orbit"],
+      devin: ["devin", "plugins", "remove", "orrery", "--yes"],
+      "devin-cloud": ["devin", "plugins", "remove", "orrery-cloud", "--yes"],
+      "gemini-cli": ["gemini", "extensions", "uninstall", "orrery"],
+      antigravity: ["agy", "plugin", "uninstall", "orrery"],
+      pi: ["pi", "remove", join(packageRoot, "bundles", "pi")],
+      hermes: ["hermes", "plugins", "remove", "orrery"],
+    };
+    for (const [id, argv] of Object.entries(expectedBundled)) {
+      const plan = await getHarness(id).planUninstall(bundledCtx);
+      assert.equal(plan.mode, "commands");
+      assert.deepEqual(plan.commands.map((c) => [c.command, ...c.args]), [argv]);
+    }
+    assert.equal((await getHarness("cursor").planUninstall(bundledCtx)).mode, "manual");
+    assert.equal((await getHarness("opencode").planUninstall(bundledCtx)).mode, "manual");
+
+    const remoteCtx = await makeContext({ detected: ["opencode", "pi"], source: "remote" });
+    assert.deepEqual(
+      (await getHarness("opencode").planUninstall(remoteCtx)).commands.map((c) => [c.command, ...c.args]),
+      [["opencode", "plugin", "remove", "@forge-orbit/opencode-orrery"]],
+    );
+    assert.deepEqual(
+      (await getHarness("pi").planUninstall(remoteCtx)).commands.map((c) => [c.command, ...c.args]),
+      [["pi", "remove", "npm:@forge-orbit/pi-orrery"]],
+    );
+  });
+
+  await t.test("CLI remove uninstalls selected Harnesses without touching config.json", async () => {
+    const home = await tempDir(t, "orrery-cli-remove-");
+    const runs = [];
+    const out = collector();
+    const err = collector();
+    const code = await runCli(["remove", "hermes", "codex", "--json"], {
+      env: { HOME: home },
+      platform: "linux",
+      stdout: out.stream,
+      stderr: err.stream,
+      which: async (name) => `/usr/bin/${name}`,
+      runCommand: async (planned) => {
+        runs.push([planned.command, ...planned.args]);
+      },
+    });
+    assert.equal(code, 0, err.text());
+    const payload = JSON.parse(out.text());
+    assert.equal(payload.ok, true);
+    assert.equal(payload.command, "remove");
+    assert.deepEqual(payload.removed, ["hermes", "codex"]);
+    assert.deepEqual(runs, [
+      ["hermes", "plugins", "remove", "orrery"],
+      ["codex", "plugin", "remove", "orrery@forge-orbit"],
+    ]);
+  });
+
+  await t.test("CLI set-url updates URL while preserving existing agent.key and verifies /mcp", async () => {
+    const home = await tempDir(t, "orrery-cli-seturl-");
+    const configPath = join(home, ".config", "orrery", "config.json");
+    const secret = "orr_ak_keep_existing_key_12345";
+    await writeConfigCredentials({
+      url: "https://old.orrery.example.com",
+      key: secret,
+      configPath,
+      platform: "linux",
+      env: { HOME: home },
+    });
+
+    const verified = [];
+    const out = collector();
+    const err = collector();
+    const code = await runCli(
+      ["set-url", "https://new.orrery.example.com/app", "--config-file", configPath, "--json"],
+      {
+        env: { HOME: home },
+        platform: "linux",
+        stdout: out.stream,
+        stderr: err.stream,
+        verifyConnectivity: async ({ credentials }) => {
+          verified.push({ url: credentials.url, key: credentials.key });
+          return { ok: true, protocolVersion: "2025-03-26", toolCount: 39, tools: [] };
+        },
+      },
+    );
+    assert.equal(code, 0, err.text());
+    const payload = JSON.parse(out.text());
+    assert.equal(payload.ok, true);
+    assert.equal(payload.command, "set-url");
+    assert.equal(payload.credentials.url, "https://new.orrery.example.com/app");
+    assert.equal(payload.credentials.wroteKey, false);
+    assert.ok(!out.text().includes(secret), "set-url must never echo the key");
+    assert.deepEqual(verified, [{ url: "https://new.orrery.example.com/app", key: secret }]);
+    const saved = JSON.parse(await readFile(configPath, "utf8"));
+    assert.equal(saved.url, "https://new.orrery.example.com/app");
+    assert.equal(saved.apiKeyFile, "agent.key");
+  });
+
+  await t.test("CLI config rotates only the key when --url is omitted", async () => {
+    const home = await tempDir(t, "orrery-cli-config-key-");
+    const configPath = join(home, ".config", "orrery", "config.json");
+    await writeConfigCredentials({
+      url: "https://stable.orrery.example.com",
+      key: "orr_ak_old_secret",
+      configPath,
+      platform: "linux",
+      env: { HOME: home },
+    });
+    const newSecret = "orr_ak_rotated_secret_67890";
+    const out = collector();
+    const err = collector();
+    const code = await runCli(
+      ["config", "--key-env", "NEW_KEY", "--config-file", configPath, "--no-verify", "--json"],
+      {
+        env: { HOME: home, NEW_KEY: newSecret },
+        platform: "linux",
+        stdout: out.stream,
+        stderr: err.stream,
+      },
+    );
+    assert.equal(code, 0, err.text());
+    const payload = JSON.parse(out.text());
+    assert.equal(payload.ok, true);
+    assert.equal(payload.credentials.url, "https://stable.orrery.example.com/");
+    assert.equal(payload.credentials.wroteKey, true);
+    assert.ok(!out.text().includes(newSecret));
+    const keyContents = (await readFile(join(home, ".config", "orrery", "agent.key"), "utf8")).trim();
+    assert.equal(keyContents, newSecret);
+  });
+
+  await t.test("interactive TUI action menu supports changing URL and removing Harnesses", async () => {
+    const home = await tempDir(t, "orrery-tui-menu-");
+    const configPath = join(home, ".config", "orrery", "config.json");
+    const secret = "orr_ak_tui_menu_secret";
+    await writeConfigCredentials({
+      url: "https://before.example.com",
+      key: secret,
+      configPath,
+      platform: "linux",
+      env: { HOME: home },
+    });
+
+    // 1. Choose "config" from top-level menu, change URL, keep existing key
+    const configUi = {
+      ...mockUi({
+        confirmations: [true, true],
+        textValue: "https://after.example.com",
+      }),
+      async select() {
+        return "config";
+      },
+    };
+    const context = await makeContext({ detected: ["hermes"] });
+    const configSummary = await runInteractiveInstaller({
+      context,
+      ui: configUi,
+      env: { HOME: home },
+      platform: "linux",
+      configFile: configPath,
+      verify: false,
+    });
+    assert.equal(configSummary.ok, true);
+    assert.equal(configSummary.action, "config");
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).url, "https://after.example.com/");
+
+    // 2. Choose "remove" from top-level menu, uninstall hermes
+    const runs = [];
+    const removeContext = await makeContext({
+      detected: ["hermes"],
+      run: async (planned) => runs.push([planned.command, ...planned.args]),
+    });
+    const removeUi = {
+      ...mockUi({ chosen: ["hermes"], confirmations: [true] }),
+      async select() {
+        return "remove";
+      },
+    };
+    const removeSummary = await runInteractiveInstaller({
+      context: removeContext,
+      ui: removeUi,
+      env: { HOME: home },
+      platform: "linux",
+      configFile: configPath,
+      verify: false,
+    });
+    assert.equal(removeSummary.ok, true);
+    assert.equal(removeSummary.action, "remove");
+    assert.deepEqual(runs, [["hermes", "plugins", "remove", "orrery"]]);
   });
 });

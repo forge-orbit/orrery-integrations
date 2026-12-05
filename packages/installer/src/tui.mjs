@@ -14,7 +14,12 @@ import {
   writeConfigCredentials,
 } from "./credentials-store.mjs";
 import { hasKeySource, readKeyFile, readKeyInput } from "./credential-flags.mjs";
-import { detectAllHarnesses, getHarness, installHarnesses } from "./harnesses.mjs";
+import {
+  detectAllHarnesses,
+  getHarness,
+  installHarnesses,
+  uninstallHarnesses,
+} from "./harnesses.mjs";
 import { verifyMcpConnectivity } from "./verify-mcp.mjs";
 
 /** Sentinel returned by the readline fallback when the user cancels. */
@@ -30,6 +35,16 @@ function createClackUi(clack) {
       warn: (message) => clack.log.warn(message),
       error: (message) => clack.log.error(message),
       success: (message) => clack.log.success(message),
+    },
+    async select({ message, options }) {
+      return clack.select({
+        message,
+        options: options.map((option) => ({
+          value: option.value,
+          label: option.label,
+          hint: option.hint,
+        })),
+      });
     },
     async selectHarnesses({ message, options, initialValues }) {
       return clack.multiselect({
@@ -135,6 +150,22 @@ function createReadlineUi({ input, output }) {
       warn: (message) => write(`warning: ${message}`),
       error: (message) => write(`error: ${message}`),
       success: (message) => write(`ok: ${message}`),
+    },
+    async select({ message, options }) {
+      write(message);
+      options.forEach((option, index) => {
+        const hint = option.hint ? ` — ${option.hint}` : "";
+        write(`  ${index + 1}. ${option.label}${hint}`);
+      });
+      for (;;) {
+        const answer = (await readline.question("Enter a number [1]: ")).trim();
+        if (answer.toLowerCase() === "q" || answer.toLowerCase() === "cancel") return CANCEL;
+        if (answer === "") return options[0]?.value ?? CANCEL;
+        const index = Number.parseInt(answer, 10);
+        const option = options[index - 1];
+        if (option) return option.value;
+        write(`Enter a number between 1 and ${options.length}.`);
+      }
     },
     async selectHarnesses({ message, options, initialValues = [] }) {
       write(message);
@@ -284,6 +315,270 @@ function describePlan(plan) {
   return plan.commands.map((planned) => `$ ${planned.display}`).join("\n");
 }
 
+async function runInteractiveRemove({ activeUi, context, detections, detectedIds, options, status }) {
+  const chosen = await activeUi.selectHarnesses({
+    message: "Which Harnesses should have the Orrery Integration removed?",
+    options: detections.map((entry) => ({
+      value: entry.id,
+      label: entry.name,
+      hint: entry.detected ? "detected" : "not detected",
+    })),
+    initialValues: [],
+  });
+  if (activeUi.isCancel(chosen)) return cancelled(activeUi, "Removal cancelled.");
+  const selectedIds = Array.isArray(chosen)
+    ? chosen.filter((id) => typeof id === "string" && getHarness(id) !== null)
+    : [];
+  if (selectedIds.length === 0) {
+    activeUi.note("No Harness was selected, so nothing was removed.", "Nothing to do");
+    activeUi.outro("Orrery Integrations finished without changes.");
+    return {
+      ok: true,
+      cancelled: false,
+      action: "remove",
+      selected: [],
+      results: [],
+      credentials: null,
+      credentialWrite: null,
+      verification: null,
+      warning: status.warning,
+    };
+  }
+  if (!options.yes) {
+    const proceed = await activeUi.confirm({
+      message: `Remove Orrery from ${selectedIds.join(", ")}?`,
+      initialValue: false,
+    });
+    if (activeUi.isCancel(proceed) || !proceed) return cancelled(activeUi, "Removal cancelled.");
+  }
+
+  let spinner = null;
+  const results = await uninstallHarnesses({
+    selected: selectedIds,
+    context,
+    dryRun: options.dryRun,
+    onStart: options.dryRun
+      ? null
+      : (harness) => {
+        spinner = activeUi.spinner();
+        spinner.start(`Removing ${harness.name}...`);
+      },
+    onResult: (result, harness) => {
+      const name = harness?.name ?? result.id;
+      if (options.dryRun) {
+        if (result.plan) activeUi.note(redact(describePlan(result.plan)), `${name} dry run`);
+        else if (!result.ok) activeUi.log.error(redact(`${name}: ${result.message}`));
+        return;
+      }
+      spinner?.stop(result.ok ? `${name} removed.` : `${name} failed.`);
+      spinner = null;
+      if (!result.ok) {
+        activeUi.log.error(redact(`${name}: ${result.message}`));
+        return;
+      }
+      if (result.manual && result.steps.length > 0) {
+        activeUi.note(redact(result.steps.map((step) => `- ${step}`).join("\n")), `${name} manual steps`);
+      }
+    },
+  });
+  const failures = results.filter((result) => !result.ok);
+  const ok = failures.length === 0;
+  activeUi.log.info("Credentials in config.json were left unchanged.");
+  activeUi.outro(
+    ok
+      ? `Removed Orrery from ${results.length} Harness(es).`
+      : `Finished with ${failures.length} failed removal(s).`,
+  );
+  return {
+    ok,
+    cancelled: false,
+    action: "remove",
+    selected: selectedIds,
+    results,
+    credentials: null,
+    credentialWrite: null,
+    verification: null,
+    warning: status.warning,
+  };
+}
+
+async function runInteractiveConfig({
+  activeUi,
+  options,
+  status,
+  env,
+  platform,
+  targetConfigFile,
+  verify,
+  writeCredentials,
+  verifyConnectivity,
+}) {
+  const urlAnswer = await activeUi.text({
+    message: "Orrery server URL",
+    placeholder: "https://orrery.example.com",
+    initialValue: options.url ?? status.config.url ?? trimmed(env.ORRERY_URL) ?? "",
+    validate: validateUrl,
+  });
+  if (activeUi.isCancel(urlAnswer)) return cancelled(activeUi, "Configuration cancelled.");
+
+  const hasExistingKey = status.config.valid && status.config.keyReadable && Boolean(status.config.keyFile);
+  let key = null;
+  let keyFile = options.keyFile ?? (hasExistingKey ? status.config.keyFile : null);
+  let rotateKey = !hasExistingKey;
+  if (hasExistingKey) {
+    const keepKey = await activeUi.confirm({
+      message: `Keep existing API key file (${status.config.keyFile})?`,
+      initialValue: true,
+    });
+    if (activeUi.isCancel(keepKey)) return cancelled(activeUi, "Configuration cancelled.");
+    rotateKey = !keepKey;
+  }
+  if (rotateKey) {
+    const keyAnswer = await activeUi.password({
+      message: "Workspace-scoped agent API key (orr_ak_...); input stays hidden",
+      validate: validateKey,
+    });
+    if (activeUi.isCancel(keyAnswer)) return cancelled(activeUi, "Configuration cancelled.");
+    key = keyAnswer;
+    keyFile = options.keyFile ?? null;
+  }
+
+  if (!options.yes) {
+    const proceed = await activeUi.confirm({
+      message: `Save Orrery URL ${urlAnswer}${rotateKey ? " and new API key" : ""}?`,
+      initialValue: true,
+    });
+    if (activeUi.isCancel(proceed) || !proceed) return cancelled(activeUi, "Configuration cancelled.");
+  }
+
+  let credentialWrite;
+  let credentials;
+  try {
+    credentialWrite = await writeCredentials({
+      url: urlAnswer,
+      key,
+      keyFile,
+      configPath: targetConfigFile,
+      platform,
+      env,
+      dryRun: options.dryRun === true,
+    });
+    const resolvedKey = key ?? await readKeyFile(credentialWrite.keyFile);
+    credentials = { url: credentialWrite.url, key: resolvedKey };
+  } catch (error) {
+    activeUi.log.error(redact(error?.message ?? "Could not write the Orrery credentials."));
+    return cancelled(activeUi, "Configuration cancelled.");
+  }
+
+  let verification = null;
+  if (options.dryRun) {
+    activeUi.log.info("Dry run: /mcp verification was skipped.");
+  } else if (verify && options.verify !== false) {
+    const spinner = activeUi.spinner();
+    spinner.start("Verifying Orrery /mcp connectivity...");
+    try {
+      verification = await verifyConnectivity({ credentials });
+    } catch (error) {
+      verification = { ok: false, message: redact(error?.message ?? "Orrery /mcp verification failed.") };
+    }
+    spinner.stop(verification.ok ? "Orrery /mcp verified." : "Orrery /mcp verification failed.");
+    if (verification.ok) {
+      activeUi.log.success(
+        `Connected to Orrery /mcp (protocol ${verification.protocolVersion}, ${verification.toolCount} tools).`,
+      );
+    } else {
+      activeUi.log.error(redact(verification.message));
+    }
+  }
+  const ok = verification === null || verification.ok;
+  activeUi.outro(ok ? `Saved Orrery config for ${credentialWrite.url}.` : "Saved config, but /mcp verification failed.");
+  return {
+    ok,
+    cancelled: false,
+    action: "config",
+    selected: [],
+    results: [],
+    credentials: { url: credentialWrite.url, source: "config" },
+    credentialWrite: {
+      configPath: credentialWrite.configPath,
+      keyFile: credentialWrite.keyFile,
+      url: credentialWrite.url,
+      dryRun: credentialWrite.dryRun,
+      writes: credentialWrite.writes,
+    },
+    verification,
+    warning: status.warning,
+  };
+}
+
+async function runInteractiveStatus({
+  activeUi,
+  detections,
+  status,
+  env,
+  platform,
+  verify,
+  verifyConnectivity,
+}) {
+  const harnessLines = detections.map(
+    (entry) => `[${entry.detected ? "x" : " "}] ${entry.name} (${entry.id}) — ${entry.detail}`,
+  );
+  activeUi.note(harnessLines.join("\n"), "Detected Harnesses");
+  const cfgLine = status.config.valid
+    ? `${status.config.path} → ${status.config.url} (${status.config.keyReadable ? "key readable" : "key unreadable"})`
+    : status.config.exists
+      ? `${status.config.path} (invalid: ${status.config.message})`
+      : `${status.config.path ?? "default"} (missing)`;
+  activeUi.note(
+    `config.json: ${cfgLine}\nenvironment: ${status.envActive ? status.activeVariables.join(", ") : "none"}`,
+    "Credential Source",
+  );
+
+  let verification = null;
+  if (verify) {
+    let credentials = null;
+    try {
+      credentials = status.envActive
+        ? await resolveCredentials({ env, platform })
+        : status.config.valid && status.config.keyReadable
+          ? await diskCredentials(status.config.path, env, platform)
+          : null;
+    } catch (error) {
+      activeUi.log.error(redact(error?.message ?? "Could not load credentials."));
+    }
+    if (credentials !== null) {
+      const spinner = activeUi.spinner();
+      spinner.start("Verifying Orrery /mcp connectivity...");
+      try {
+        verification = await verifyConnectivity({ credentials });
+      } catch (error) {
+        verification = { ok: false, message: redact(error?.message ?? "Orrery /mcp verification failed.") };
+      }
+      spinner.stop(verification.ok ? "Orrery /mcp verified." : "Orrery /mcp verification failed.");
+      if (verification.ok) {
+        activeUi.log.success(
+          `Connected to Orrery /mcp (protocol ${verification.protocolVersion}, ${verification.toolCount} tools).`,
+        );
+      } else {
+        activeUi.log.error(redact(verification.message));
+      }
+    }
+  }
+  const ok = verification === null || verification.ok;
+  activeUi.outro("Status check complete.");
+  return {
+    ok,
+    cancelled: false,
+    action: "status",
+    selected: [],
+    results: [],
+    credentials: status.config.url ? { url: status.config.url, source: status.envActive ? "env" : "config" } : null,
+    credentialWrite: null,
+    verification,
+    warning: status.warning,
+  };
+}
+
 /**
  * Run the interactive installer against a normalized UI adapter.
  *
@@ -321,6 +616,61 @@ export async function runInteractiveInstaller({
 
     const detections = await detectAllHarnesses(context);
     const detectedIds = detections.filter((entry) => entry.detected).map((entry) => entry.id);
+
+    let action = options.command ?? "install";
+    const hasSuppliedCreds = options.url != null || hasKeySource(options);
+    const alreadyConfigured = status.config.exists || status.envActive;
+    if (
+      options.command == null
+      && !hasSuppliedCreds
+      && alreadyConfigured
+      && typeof activeUi.select === "function"
+    ) {
+      const picked = await activeUi.select({
+        message: "What would you like to do?",
+        options: [
+          { value: "install", label: "Add / install Harnesses", hint: "install or update Integrations" },
+          { value: "remove", label: "Remove / uninstall Harnesses", hint: "uninstall Integrations via native CLI" },
+          {
+            value: "config",
+            label: "Change Orrery URL or API key",
+            hint: status.config.url ? `current: ${status.config.url}` : "write config.json",
+          },
+          { value: "status", label: "Check status & verify /mcp", hint: "inspect detections and test connection" },
+        ],
+      });
+      if (activeUi.isCancel(picked)) return cancelled(activeUi, "Cancelled.");
+      action = picked;
+    }
+
+    if (action === "remove") {
+      return await runInteractiveRemove({ activeUi, context, detections, detectedIds, options, status });
+    }
+    if (action === "config") {
+      return await runInteractiveConfig({
+        activeUi,
+        options,
+        status,
+        env,
+        platform,
+        targetConfigFile,
+        verify,
+        writeCredentials,
+        verifyConnectivity,
+      });
+    }
+    if (action === "status") {
+      return await runInteractiveStatus({
+        activeUi,
+        detections,
+        status,
+        env,
+        platform,
+        verify,
+        verifyConnectivity,
+      });
+    }
+
     const chosen = await activeUi.selectHarnesses({
       message: "Which Harnesses should receive the Orrery Integration?",
       options: detections.map((entry) => ({

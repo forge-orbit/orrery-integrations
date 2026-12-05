@@ -13,6 +13,7 @@ import {
   createHarnessContext,
   detectAllHarnesses,
   installHarnesses,
+  uninstallHarnesses,
 } from "./harnesses.mjs";
 import { runInteractiveInstaller } from "./tui.mjs";
 import { PACKAGE_VERSION } from "./version.mjs";
@@ -160,6 +161,155 @@ function printCredentialSummary(prepared, stdout) {
   }
 }
 
+async function verifyResult({ options, credentials, overrides }) {
+  if (options.dryRun) {
+    return { ok: true, skipped: true, message: "dry run; not contacted" };
+  }
+  if (!options.verify) {
+    return { ok: true, skipped: true, message: "skipped with --no-verify" };
+  }
+  const check = await (overrides.verifyConnectivity ?? verifyMcpConnectivity)({
+    credentials,
+    fetchImpl: overrides.fetchImpl,
+  });
+  return check.ok
+    ? {
+      ok: true,
+      skipped: false,
+      protocolVersion: check.protocolVersion,
+      toolCount: check.toolCount,
+      tools: check.tools,
+    }
+    : { ok: false, skipped: false, message: check.message };
+}
+
+function printVerificationHuman(verification, stdout, stderr) {
+  if (verification.skipped) {
+    writeLine(stdout, `Verification: ${verification.message}`);
+  } else if (verification.ok) {
+    writeLine(
+      stdout,
+      `Verification: connected to /mcp (protocol ${verification.protocolVersion}, `
+        + `${verification.toolCount} tools).`,
+    );
+  } else {
+    writeLine(stderr, `Verification failed: ${verification.message}`);
+  }
+}
+
+async function handleConfigUpdate({
+  command,
+  options,
+  status,
+  env,
+  platform,
+  stdin,
+  stdout,
+  stderr,
+  fs,
+  overrides,
+}) {
+  const keySource = hasKeySource(options);
+  let url = options.url;
+  let key = null;
+  let keyFile = options.keyFile;
+
+  if (url === null) {
+    if (status.config.valid) url = status.config.url;
+    else {
+      throw new Error(
+        `No valid config.json exists at ${status.config.path ?? "the default path"}. `
+          + "Pass --url alongside --key-stdin, --key-env, or --key-file.",
+      );
+    }
+  }
+
+  if (keySource) {
+    const input = await readKeyInput({ options, env, stdin });
+    key = input.key;
+  } else if (status.config.valid && status.config.keyReadable && status.config.keyFile) {
+    keyFile = status.config.keyFile;
+  } else {
+    throw new Error(
+      "No readable existing key file was found in config.json. "
+        + "Provide the API key with --key-stdin, --key-env, or --key-file.",
+    );
+  }
+
+  const write = await writeConfigCredentials({
+    url,
+    key,
+    keyFile,
+    configPath: options.configFile,
+    platform,
+    env,
+    dryRun: options.dryRun,
+    fs: fs ?? undefined,
+  });
+  const effectiveKey = key ?? await readKeyFile(write.keyFile, {
+    readFileImpl: fs?.readFile,
+  });
+  if (status.warning) writeLine(stderr, `warning: ${status.warning}`);
+
+  const verification = await verifyResult({
+    options,
+    credentials: { url: write.url, key: effectiveKey },
+    overrides,
+  });
+
+  const summary = {
+    ok: verification.ok || verification.skipped === true,
+    command,
+    version: VERSION,
+    dryRun: options.dryRun,
+    credentials: {
+      source: "config",
+      url: write.url,
+      configPath: write.configPath,
+      keyFile: write.keyFile,
+      wroteKey: write.wroteKey,
+      writes: write.writes,
+    },
+    verification,
+    warning: status.warning,
+  };
+
+  if (options.json) {
+    stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+  } else {
+    writeLine(
+      stdout,
+      summary.dryRun
+        ? "Dry run: no files were written."
+        : `Updated Orrery URL to ${write.url}${write.wroteKey ? " and rotated the API key" : " (kept existing API key file)"}.`,
+    );
+    printCredentialSummary({ source: "config", write }, stdout);
+    writeLine(stdout, "");
+    printVerificationHuman(verification, stdout, stderr);
+  }
+  return summary.ok ? 0 : 1;
+}
+
+function printRemoveHuman({ summary, stdout }) {
+  writeLine(
+    stdout,
+    summary.dryRun
+      ? "Dry run: no uninstall commands were executed."
+      : `Removed Orrery Integrations for ${summary.removed.length} Harness(es):`,
+  );
+  writeLine(stdout, "");
+  for (const result of summary.results) {
+    const label = result.manual ? "manual" : result.ok ? "ok" : "failed";
+    writeLine(stdout, `[${label}] ${result.id}${result.message ? ` — ${result.message}` : ""}`);
+    for (const command of result.commands ?? []) {
+      writeLine(stdout, `  ${summary.dryRun ? "would run" : "ran"}: ${command.display}`);
+    }
+    for (const step of result.steps ?? []) writeLine(stdout, `  - ${step}`);
+  }
+  writeLine(stdout, "");
+  writeLine(stdout, "Credentials in config.json were left unchanged.");
+}
+
 function printInstallHuman({ summary, prepared, stdout, stderr }) {
   writeLine(
     stdout,
@@ -182,17 +332,7 @@ function printInstallHuman({ summary, prepared, stdout, stderr }) {
     }
   }
   writeLine(stdout, "");
-  if (summary.verification.skipped) {
-    writeLine(stdout, `Verification: ${summary.verification.message}`);
-  } else if (summary.verification.ok) {
-    writeLine(
-      stdout,
-      `Verification: connected to /mcp (protocol ${summary.verification.protocolVersion}, `
-        + `${summary.verification.toolCount} tools).`,
-    );
-  } else {
-    writeLine(stderr, `Verification failed: ${summary.verification.message}`);
-  }
+  printVerificationHuman(summary.verification, stdout, stderr);
 }
 
 /**
@@ -257,6 +397,54 @@ export async function runCli(argv = [], overrides = {}) {
     return 0;
   }
 
+  const interactive = overrides.ui != null || (stdin.isTTY === true && stdout.isTTY === true);
+
+  if (options.command === "set-url" || options.command === "config") {
+    const hasUpdateFlags = options.url !== null || hasKeySource(options);
+    if (options.command === "config" && !hasUpdateFlags) {
+      if (interactive && !options.json) {
+        const summary = await runInteractiveInstaller({
+          context,
+          options,
+          ui: overrides.ui ?? null,
+          env,
+          platform,
+          configFile: options.configFile,
+          verify: options.verify,
+          input: stdin,
+          output: stdout,
+          inspect: overrides.inspectCredentials ?? inspectExistingCredentials,
+          writeCredentials: overrides.writeCredentials ?? writeConfigCredentials,
+          verifyConnectivity: overrides.verifyConnectivity ?? verifyMcpConnectivity,
+        });
+        return summary.ok ? 0 : 1;
+      }
+      if (options.json) {
+        stdout.write(`${JSON.stringify(listPayload(detections, status), null, 2)}\n`);
+      } else {
+        printListHuman(detections, status, stdout);
+      }
+      return 0;
+    }
+    try {
+      return await handleConfigUpdate({
+        command: options.command,
+        options,
+        status,
+        env,
+        platform,
+        stdin,
+        stdout,
+        stderr,
+        fs,
+        overrides,
+      });
+    } catch (error) {
+      writeLine(stderr, `error: ${redact(error?.message ?? "Credential update failed.")}`);
+      return 2;
+    }
+  }
+
   const detectedIds = detections.filter((entry) => entry.detected).map((entry) => entry.id);
   const selected = options.harnesses.length > 0
     ? options.harnesses
@@ -264,8 +452,76 @@ export async function runCli(argv = [], overrides = {}) {
       ? detectedIds
       : [];
 
+  if (options.command === "remove") {
+    if (selected.length === 0 && !options.allDetected) {
+      if (!interactive) {
+        writeLine(
+          stderr,
+          "error: No Harness specified to remove. Pass Harness IDs (for example: "
+            + "orrery-integrations remove hermes codex), --harness <list>, or --all-detected.",
+        );
+        return 2;
+      }
+      if (options.json) {
+        writeLine(
+          stderr,
+          "error: --json requires explicit Harness IDs, --harness, or --all-detected; "
+            + "interactive prompts cannot emit clean JSON.",
+        );
+        return 2;
+      }
+      const summary = await runInteractiveInstaller({
+        context,
+        options,
+        ui: overrides.ui ?? null,
+        env,
+        platform,
+        configFile: options.configFile,
+        verify: options.verify,
+        input: stdin,
+        output: stdout,
+        inspect: overrides.inspectCredentials ?? inspectExistingCredentials,
+        writeCredentials: overrides.writeCredentials ?? writeConfigCredentials,
+        verifyConnectivity: overrides.verifyConnectivity ?? verifyMcpConnectivity,
+      });
+      return summary.ok ? 0 : 1;
+    }
+    if (selected.length === 0) {
+      writeLine(stderr, "error: No Harness was detected on PATH. Pass Harness IDs explicitly.");
+      return 2;
+    }
+    const results = await uninstallHarnesses({
+      selected,
+      context,
+      dryRun: options.dryRun,
+      onResult: (result, harness) => {
+        if (!result.ok) {
+          writeLine(stderr, `error: ${harness?.name ?? result.id}: ${result.message}`);
+        }
+      },
+    });
+    const failures = results.filter((result) => !result.ok);
+    const summary = {
+      ok: failures.length === 0,
+      command: "remove",
+      version: VERSION,
+      dryRun: options.dryRun,
+      selected,
+      removed: results.filter((result) => result.ok).map((result) => result.id),
+      results: results.map((result) => {
+        const { plan, ...rest } = result;
+        return { ...rest, plan };
+      }),
+    };
+    if (options.json) {
+      stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      printRemoveHuman({ summary, stdout });
+    }
+    return summary.ok ? 0 : 1;
+  }
+
   if (selected.length === 0 && options.harnesses.length === 0 && !options.allDetected) {
-    const interactive = overrides.ui != null || (stdin.isTTY === true && stdout.isTTY === true);
     if (!interactive) {
       writeLine(
         stderr,
@@ -338,26 +594,11 @@ export async function runCli(argv = [], overrides = {}) {
     },
   });
 
-  let verification;
-  if (options.dryRun) {
-    verification = { ok: true, skipped: true, message: "dry run; not contacted" };
-  } else if (!options.verify) {
-    verification = { ok: true, skipped: true, message: "skipped with --no-verify" };
-  } else {
-    const check = await (overrides.verifyConnectivity ?? verifyMcpConnectivity)({
-      credentials: prepared.credentials,
-      fetchImpl: overrides.fetchImpl,
-    });
-    verification = check.ok
-      ? {
-        ok: true,
-        skipped: false,
-        protocolVersion: check.protocolVersion,
-        toolCount: check.toolCount,
-        tools: check.tools,
-      }
-      : { ok: false, skipped: false, message: check.message };
-  }
+  const verification = await verifyResult({
+    options,
+    credentials: prepared.credentials,
+    overrides,
+  });
 
   const failures = results.filter((result) => !result.ok);
   const summary = {

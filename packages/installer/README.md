@@ -18,8 +18,27 @@ npx --package @forge-orbit/orrery-integrations orrery-install
 
 The TUI pre-selects every Harness it detects on `PATH`, then lets you choose
 Harnesses, reuse or enter `ORRERY_URL` plus a masked API key, and runs each
-native install. It prints per-Harness follow-up steps and warns when ambient
-`ORRERY_*` variables override `config.json`.
+native install. Once configured, re-running the TUI opens an action menu to
+**add Harnesses**, **remove Harnesses**, **change your Orrery URL or API key**,
+or **check status & verify `/mcp`**. It prints per-Harness follow-up steps and
+warns when ambient `ORRERY_*` variables override `config.json`.
+
+## Manage Harnesses, URL, and API key
+
+```sh
+# Add or remove Harnesses:
+npx @forge-orbit/orrery-integrations add claude-code hermes
+npx @forge-orbit/orrery-integrations remove hermes codex
+
+# Change only the Orrery server URL (preserves existing agent.key and verifies /mcp):
+npx @forge-orbit/orrery-integrations set-url https://new-orrery.example.com
+
+# Rotate only the API key (preserves existing URL in config.json):
+npx @forge-orbit/orrery-integrations config --key-env ORRERY_API_KEY
+
+# Interactive URL / API key editor or status check:
+npx @forge-orbit/orrery-integrations config
+```
 
 ## Non-interactive
 
@@ -97,7 +116,7 @@ It never combines the two sources.
 | Antigravity | `agy plugin install <bundle>` |
 | Pi | `pi install <bundle>` or `npm:@forge-orbit/pi-orrery` |
 | OpenCode V2 | Add `<bundle>` to the `plugins` array in `opencode.json`, or use `opencode plugin add @forge-orbit/opencode-orrery` |
-| Hermes | `hermes plugins install <bundle> --enable` |
+| Hermes | `hermes plugins install forge-orbit/orrery-integrations/harnesses/hermes --enable --yes-deps` (remove: `hermes plugins remove orrery`) |
 
 Cursor has no supported non-interactive plugin install, so the installer
 surfaces the exact Marketplace steps instead of editing Cursor internals.

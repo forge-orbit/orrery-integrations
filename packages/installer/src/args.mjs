@@ -14,6 +14,22 @@ export { HARNESS_IDS };
 /** Install sources understood by `--source`. */
 export const INSTALL_SOURCES = Object.freeze(["bundled", "remote"]);
 
+/** Top-level CLI subcommands (`add` aliases `install`; `uninstall` aliases `remove`). */
+export const COMMANDS = Object.freeze([
+  "install",
+  "add",
+  "remove",
+  "uninstall",
+  "set-url",
+  "config",
+]);
+
+function normalizeCommand(raw) {
+  if (raw === "add") return "install";
+  if (raw === "uninstall") return "remove";
+  return raw;
+}
+
 const VALUE_FLAGS = new Set([
   "--harness",
   "--url",
@@ -38,6 +54,7 @@ const BOOLEAN_FLAGS = new Set([
 
 function emptyOptions() {
   return {
+    command: null,
     harnesses: [],
     allDetected: false,
     url: null,
@@ -62,17 +79,17 @@ function splitFlag(argument) {
   return { name: argument.slice(0, index), inline: argument.slice(index + 1) };
 }
 
-/** Parse one `--harness` value into validated IDs without duplicates. */
-function parseHarnessValue(value, options, errors) {
+/** Parse one `--harness` (or positional harness) value into validated IDs without duplicates. */
+function parseHarnessValue(value, options, errors, label = "--harness") {
   if (value.trim() === "") {
-    errors.push("--harness requires at least one Integration ID.");
+    errors.push(`${label} requires at least one Integration ID.`);
     return;
   }
   for (const raw of value.split(",")) {
     const id = raw.trim();
     if (id === "") continue;
     if (!HARNESS_IDS.includes(id)) {
-      errors.push(`Unknown Integration ID for --harness: ${id}`);
+      errors.push(`Unknown Integration ID for ${label}: ${id}`);
       continue;
     }
     if (!options.harnesses.includes(id)) options.harnesses.push(id);
@@ -89,17 +106,22 @@ export function parseArgs(argv = []) {
   const options = emptyOptions();
   const errors = [];
   const keySources = new Set();
+  const positionals = [];
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = String(argv[index] ?? "");
     if (argument === "--") {
       for (const rest of argv.slice(index + 1)) {
-        errors.push(`Unexpected positional argument: ${rest}`);
+        positionals.push(String(rest));
       }
       break;
     }
     if (!argument.startsWith("-")) {
-      errors.push(`Unexpected positional argument: ${argument}`);
+      if (options.command === null && positionals.length === 0 && COMMANDS.includes(argument)) {
+        options.command = normalizeCommand(argument);
+      } else {
+        positionals.push(argument);
+      }
       continue;
     }
     if (argument === "-h") {
@@ -215,6 +237,28 @@ export function parseArgs(argv = []) {
     }
   }
 
+  if (options.command === "install" || options.command === "remove") {
+    for (const positional of positionals) {
+      parseHarnessValue(positional, options, errors, options.command);
+    }
+  } else if (options.command === "set-url") {
+    for (const positional of positionals) {
+      if (options.url === null) {
+        if (positional.trim() === "") errors.push("set-url requires a non-empty URL.");
+        else options.url = positional.trim();
+      } else {
+        errors.push(`Unexpected positional argument: ${positional}`);
+      }
+    }
+    if (!options.help && options.url === null) {
+      errors.push("set-url requires a URL (for example: orrery-integrations set-url https://orrery.example.com).");
+    }
+  } else {
+    for (const positional of positionals) {
+      errors.push(`Unexpected positional argument: ${positional}`);
+    }
+  }
+
   if (keySources.size > 1) {
     errors.push("Use only one of --key-file, --key-env, or --key-stdin.");
   }
@@ -227,39 +271,49 @@ export function parseArgs(argv = []) {
 
 /** Human-readable usage text for `--help` and usage errors. */
 export function usage() {
-  return `Usage: orrery-integrations [options]
+  return `Usage: orrery-integrations [command] [options]
 
-Interactively detect Harnesses, install their Orrery Integrations, write an
-ADR 0001 Credential Source, and verify /mcp connectivity.
+Interactively detect Harnesses, add or remove their Orrery Integrations,
+update your ADR 0001 Credential Source (URL / API key), and verify /mcp.
+
+Commands:
+  (default)                Open the interactive TUI (or install via flags).
+  add <harness...>         Install one or more Integrations (alias: install).
+  remove <harness...>      Uninstall one or more Integrations (alias: uninstall).
+  set-url <url>            Change the Orrery server URL in config.json while
+                           keeping the existing API key file, then verify /mcp.
+  config                   Inspect or update Orrery URL and/or API key.
 
 Options:
-  --harness <list>       Comma-separated or repeatable Integration IDs:
-                         ${HARNESS_IDS.join(", ")}
-  --all-detected         Select every Harness detected on PATH.
-  --url <url>            Orrery base URL (http/https, subpaths preserved).
-  --key-file <path>      Reuse an existing key file; verify it is readable.
-  --key-env <VAR>        Read the API key from an environment variable, then
-                         write it to a 0600 key file.
-  --key-stdin            Read the API key from stdin, then write it to a 0600
-                         key file. Raw --key is intentionally unsupported.
-  --config-file <path>   Override the config.json path (ADR 0001 default).
+  --harness <list>         Comma-separated or repeatable Integration IDs:
+                           ${HARNESS_IDS.join(", ")}
+  --all-detected           Select every Harness detected on PATH.
+  --url <url>              Orrery base URL (http/https, subpaths preserved).
+  --key-file <path>        Reuse an existing key file; verify it is readable.
+  --key-env <VAR>          Read the API key from an environment variable, then
+                           write it to a 0600 key file.
+  --key-stdin              Read the API key from stdin, then write it to a 0600
+                           key file. Raw --key is intentionally unsupported.
+  --config-file <path>     Override the config.json path (ADR 0001 default).
   --source <bundled|remote>
-                         Install from a staged/checked-out bundle or from each
-                         Harness's native remote package.
-  --verify               Verify /mcp after setup (default).
-  --no-verify            Skip the /mcp verification step.
-  --dry-run              Print planned file writes and install commands only.
-  --yes                  Skip the interactive confirmation.
-  --list                 List detected Harnesses and credential status.
-  --json                 Emit machine-readable output (secret-free).
-  --help, -h             Show this help.
-  --version, -v          Print the installed version.
+                           Use a staged/checked-out bundle or each Harness's
+                           native remote package.
+  --verify                 Verify /mcp after setup or URL change (default).
+  --no-verify              Skip the /mcp verification step.
+  --dry-run                Print planned file writes and commands only.
+  --yes                    Skip the interactive confirmation.
+  --list                   List detected Harnesses and credential status.
+  --json                   Emit machine-readable output (secret-free).
+  --help, -h               Show this help.
+  --version, -v            Print the installed version.
 
 Examples:
   npx @forge-orbit/orrery-integrations
+  npx @forge-orbit/orrery-integrations add claude-code hermes
+  npx @forge-orbit/orrery-integrations remove hermes codex
+  npx @forge-orbit/orrery-integrations set-url https://orrery.example.com
+  npx @forge-orbit/orrery-integrations config --key-env ORRERY_API_KEY
   npx @forge-orbit/orrery-integrations --list --json
-  npx @forge-orbit/orrery-integrations --harness claude-code,codex \\
-    --url https://orrery.example.com --key-env ORRERY_API_KEY --yes
 
 Never pass a raw key on the command line. The installer never prints a key.
 `;

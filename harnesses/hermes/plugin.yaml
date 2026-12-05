@@ -1,5 +1,5 @@
 name: orrery
-version: 0.1.2
+version: 0.1.3
 description: Report Hermes lifecycle runs to Orrery and wait for inbox answers from the native orrery_wait_for_input tool.
 license: MIT
 provides_tools:

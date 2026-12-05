@@ -1,6 +1,6 @@
 {
   "name": "orrery-cloud",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Connect Devin Cloud sessions to Orrery: remote Streamable HTTP /mcp project tools and an Orrery run check-in workflow skill.",
   "author": {
     "name": "Forge Orbit",

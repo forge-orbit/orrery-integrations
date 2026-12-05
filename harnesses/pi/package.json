@@ -1,6 +1,6 @@
 {
   "name": "@forge-orbit/pi-orrery",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Connect Pi to Orrery: automatic run lifecycle reporting, remote /mcp tools, and a native inbox wait tool.",
   "type": "module",
   "license": "MIT",
