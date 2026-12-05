@@ -6,7 +6,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { SHARED_MODULES, bridgeIntegrations } from "./sync-shared.mjs";
+import {
+  IN_PROCESS_SHARED_MODULES,
+  SHARED_MODULES,
+  bridgeIntegrations,
+  inProcessIntegrations,
+} from "./sync-shared.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -30,6 +35,7 @@ const ALL_BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
+const ALL_IN_PROCESS_INTEGRATIONS = ["opencode", "pi"];
 
 /**
  * Collect every command declared in a Bridge Integration's real hooks config,
@@ -665,6 +671,156 @@ test("every Bridge Integration bundles a byte-for-byte copy of the shared runtim
   }
 });
 
+test("every In-Process Integration bundles a byte-for-byte copy of the in-process core", async () => {
+  const ids = await inProcessIntegrations();
+  assert.deepEqual(ids, ALL_IN_PROCESS_INTEGRATIONS);
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    const canonical = readFileSync(resolve(ROOT, "shared", name));
+    for (const id of ids) {
+      const bundled = resolve(ROOT, "harnesses", id, "src", "shared", name);
+      assert.ok(
+        existsSync(bundled),
+        `harnesses/${id}/src/shared/${name} is missing; run \`node scripts/sync-shared.mjs\``,
+      );
+      assert.deepEqual(
+        readFileSync(bundled),
+        canonical,
+        `harnesses/${id}/src/shared/${name} drifted from shared/${name}; run \`node scripts/sync-shared.mjs\``,
+      );
+    }
+  }
+});
+
+test("the Pi In-Process Integration ships a valid zero-dependency Pi package", async () => {
+  const source = "harnesses/pi";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/package.json`);
+
+  assert.equal(manifest.name, "@forge-orbit/pi-orrery");
+  assert.equal(manifest.version, version, "the Pi package version must match the repository version");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim() !== "", "the Pi package needs a description");
+  assert.equal(manifest.repository?.url, "https://github.com/forge-orbit/orrery-integrations.git");
+  assert.ok(manifest.keywords?.includes("pi-package"), "pi.dev/packages discovery needs the pi-package keyword");
+  assert.deepEqual(manifest.pi, { extensions: ["./src/index.mjs"] });
+  assert.deepEqual(manifest.exports, {
+    ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
+  });
+  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.peerDependencies, {
+    "@earendil-works/pi-coding-agent": "*",
+    typebox: "*",
+  });
+  assert.equal(Object.hasOwn(manifest, "dependencies"), false,
+    "the host supplies every runtime dependency");
+  assert.equal(Object.hasOwn(manifest, "devDependencies"), false,
+    "the package must run with no install or build step");
+
+  for (const file of [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "README.md",
+    ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+  ]) {
+    assert.ok(existsSync(resolve(ROOT, source, file)), `harnesses/pi/${file} is missing`);
+  }
+
+  for (const file of ["src/index.mjs", "src/index.d.ts"]) {
+    const text = readText(`${source}/${file}`);
+    for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)) {
+      assert.ok(
+        !match[1].startsWith("../") && !match[1].startsWith("..\\"),
+        `${source}/${file} must not reach outside the package: ${match[1]}`,
+      );
+    }
+  }
+
+  const declarations = readText(`${source}/src/index.d.ts`);
+  for (const name of ["createOrreryExtension", "formatModel", "buildPiReport", "HARNESS"]) {
+    assert.ok(declarations.includes(name), `index.d.ts must declare ${name}`);
+  }
+  assert.match(declarations, /export default function orreryExtension/);
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /pi install npm:@forge-orbit\/pi-orrery/);
+  assert.match(readme, /pi install \.\/harnesses\/pi/);
+  assert.match(readme, /global install \(without `-l`\)/,
+    "the README must recommend a global install because project installs need Project Trust");
+  assert.match(readme, /Project Trust/);
+  assert.match(readme, /ORRERY_URL/);
+  assert.match(readme, /ORRERY_API_KEY/);
+  assert.match(readme, /config\.json/, "the README must document the config.json Credential Source");
+  assert.match(readme, /--no-mcp/, "the README must document the disabled-MCP fallback");
+  assert.match(readme, /~\/\.pi\/agent\/mcp\.json/, "the README must name Pi's mcp.json fallback");
+  assert.match(readme, /Non-blocking guarantee/);
+  assert.match(readme, /Prompts, messages, transcripts, tool arguments, and tool outputs are never/);
+});
+
+test("OpenCode ships a standalone zero-dependency V2 plugin package", async () => {
+  const source = "harnesses/opencode";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/package.json`);
+
+  assert.equal(manifest.name, "@forge-orbit/opencode-orrery");
+  assert.equal(manifest.version, version, "the package version must match the repository version");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim().length > 0);
+  assert.match(manifest.repository?.url ?? "", /^https:\/\/github\.com\/forge-orbit\/orrery-integrations/);
+  assert.deepEqual(manifest.keywords, ["opencode", "opencode-plugin", "orrery", "mcp"]);
+  assert.deepEqual(manifest.exports, {
+    ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
+  });
+  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.peerDependencies, { "@opencode/plugin": "*" });
+  assert.equal(Object.hasOwn(manifest, "dependencies"), false,
+    "an In-Process Integration must not install runtime dependencies");
+  assert.equal(Object.hasOwn(manifest, "devDependencies"), false,
+    "the package must run without a build step or installed tooling");
+
+  for (const file of [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "src/index.test.mjs",
+    "README.md",
+    ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+  ]) {
+    assert.ok(existsSync(resolve(ROOT, source, file)), `expected ${source}/${file} to exist`);
+  }
+
+  const runtime = readText(`${source}/src/index.mjs`);
+  assert.match(runtime, /from "\.\/shared\/credentials\.mjs"/);
+  assert.match(runtime, /from "\.\/shared\/inbox-wait\.mjs"/);
+  assert.match(runtime, /from "\.\/shared\/hook-runtime\.mjs"/);
+  assert.match(runtime, /import\("@opencode\/plugin"\)/,
+    "the runtime must resolve the host SDK dynamically");
+  assert.ok(!runtime.includes("../../"), "the runtime must not import the monorepo shared core");
+  for (const match of runtime.matchAll(/from\s+"([^"]+)"/g)) {
+    assert.ok(match[1].startsWith("./") || match[1].startsWith("node:"),
+      `unexpected runtime import ${match[1]}`);
+  }
+
+  const declarations = readText(`${source}/src/index.d.ts`);
+  assert.match(declarations, /export default plugin;/);
+  assert.ok(!declarations.includes("../../"), "declarations must not reference the monorepo");
+  assert.ok(!/\bfrom\s+"\.\.\//.test(declarations), "declarations must not escape the package");
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /opencode plugin add @forge-orbit\/opencode-orrery/);
+  assert.match(readme, /\{env:\.\.\.\}/);
+  assert.match(readme, /\{file:\.\.\.\}/);
+  assert.match(readme, /ADR 0001/);
+  assert.match(readme, /never mix/i);
+  assert.match(readme, /multi-location/i);
+  assert.match(readme, /oauth: false/);
+  assert.match(readme, /codemode: false/);
+  assert.match(readme, /tool inputs/i);
+  assert.match(readme, /prompts/i);
+});
+
 test("the shared runtime stays zero-dependency and free of duplicated plumbing", async () => {
   for (const id of await bridgeIntegrations()) {
     const hook = readText(`harnesses/${id}/scripts/report-hook.mjs`);
@@ -674,18 +830,36 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
 
     const transport = readText(`harnesses/${id}/scripts/mcp-stdio.mjs`);
     assert.match(transport, /from "\.\/credentials\.mjs"/, `${id} mcp-stdio must use the shared credentials`);
+    assert.match(transport, /from "\.\/inbox-wait\.mjs"/, `${id} mcp-stdio must use the shared inbox wait`);
     assert.ok(!/ORRERY_API_KEY/.test(transport), `${id} mcp-stdio must not read credentials itself`);
   }
 
   const runtime = readText("shared/hook-runtime.mjs");
   assert.match(runtime, /from "\.\/credentials\.mjs"/);
   assert.match(runtime, /redirect: "error"/);
+  assert.match(runtime, /export async function deliverReport\(/);
+
+  const inboxWait = readText("shared/inbox-wait.mjs");
+  assert.match(inboxWait, /redirect: "error"/);
+  assert.match(
+    inboxWait,
+    /!Number\.isFinite\(leaseExpiresAt\) \|\| leaseExpiresAt - nowImpl\(\) < renewThresholdMs/,
+    "the shared inbox wait must keep the lease-expiry fence",
+  );
+  assert.match(inboxWait, /callTool\("renew_claim", \{ issueId, sessionId \}, signal\)/,
+    "renewal must send the original work-session ID");
+  assert.match(inboxWait, /export function createMcpClient\(/);
+  assert.match(inboxWait, /export async function waitForInput\(/);
 
   const transport = readText("shared/mcp-stdio.mjs");
-  assert.match(transport, /redirect: "error"/);
-  assert.match(transport, /!Number\.isFinite\(leaseExpiresAt\) \|\| leaseExpiresAt - Date\.now\(\) < 120_000/);
+  assert.match(transport, /from "\.\/inbox-wait\.mjs"/);
+  assert.match(transport, /from "\.\/credentials\.mjs"/);
+  assert.ok(!/function waitForInput/.test(transport),
+    "shared/mcp-stdio.mjs must import waitForInput instead of duplicating it");
+  assert.ok(!/function createMcpClient/.test(transport),
+    "shared/mcp-stdio.mjs must import createMcpClient instead of duplicating it");
 
-  for (const name of SHARED_MODULES) {
+  for (const name of [...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]) {
     const source = readText(`shared/${name}`);
     assert.ok(!/from "(?!node:|.\/)/.test(source), `shared/${name} must not import an external package`);
   }
@@ -693,10 +867,22 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
   assert.deepEqual(Object.keys(readJson("package.json")).includes("devDependencies"), false);
 });
 
+test("the installed-package verification names every shipped Integration", () => {
+  const coverage = readText(".agents/skills/verify-orrery-integrations/features/README.md");
+  const smoke = readText("scripts/smoke-installed.mjs");
+  for (const id of [...ALL_BRIDGE_INTEGRATIONS, "devin-cloud"]) {
+    assert.match(coverage, new RegExp(`\`${id}\``), `${id} must appear in the installed-package coverage matrix`);
+    assert.ok(smoke.includes(`"${id}"`), `${id} must be exercised by scripts/smoke-installed.mjs`);
+  }
+});
+
 test("the test script covers every test file in the repository", () => {
   const { scripts } = readJson("package.json");
-  assert.ok(scripts.test.includes("harnesses/*/scripts/*.test.mjs"));
-  assert.ok(scripts.test.includes("scripts/*.test.mjs"));
-  assert.ok(scripts.test.includes("shared/*.test.mjs"));
+  assert.ok(scripts.test.includes("'harnesses/*/scripts/*.test.mjs'"));
+  assert.ok(scripts.test.includes("'harnesses/*/src/**/*.test.mjs'"));
+  assert.ok(!scripts.test.includes("harnesses/*/src/*.test.mjs'"),
+    "the recursive src glob already covers top-level src tests");
+  assert.ok(scripts.test.includes("'scripts/*.test.mjs'"));
+  assert.ok(scripts.test.includes("'shared/*.test.mjs'"));
   assert.equal(scripts["sync:shared"], "node scripts/sync-shared.mjs");
 });

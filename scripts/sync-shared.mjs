@@ -1,24 +1,41 @@
-// Copy the three canonical shared bridge runtime modules verbatim into every
-// Bridge Integration's standalone `scripts/` directory.
+// Copy the canonical shared runtime modules verbatim into every Integration.
 //
-// Each `harnesses/<id>/` directory is installed standalone on a user's machine,
-// so it cannot import `../../shared/...` at run time (ADR 0002). This script is
-// the single sync step; `npm test` enforces byte-for-byte parity afterwards.
+// Bridge Integrations receive all four zero-dependency modules in their
+// standalone `scripts/` directory. In-Process Integrations receive the three
+// modules their native code imports in `src/shared/`. Each `harnesses/<id>/`
+// directory is installed standalone on a user's machine, so it cannot import
+// `../../shared/...` at run time (ADR 0002 and ADR 0004). This script is the
+// single sync step; `npm test` enforces byte-for-byte parity afterwards.
 //
 // Zero dependencies. Usage: `node scripts/sync-shared.mjs` (or `pnpm sync:shared`).
 import { copyFile, mkdir, readdir, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** Modules copied into every Bridge Integration's `scripts/` directory. */
 export const SHARED_MODULES = Object.freeze([
   "credentials.mjs",
+  "inbox-wait.mjs",
   "mcp-stdio.mjs",
+  "hook-runtime.mjs",
+]);
+
+/** Modules copied into every In-Process Integration's `src/shared/` directory. */
+export const IN_PROCESS_SHARED_MODULES = Object.freeze([
+  "credentials.mjs",
+  "inbox-wait.mjs",
   "hook-runtime.mjs",
 ]);
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SHARED_DIR = join(ROOT, "shared");
 const HARNESSES_DIR = join(ROOT, "harnesses");
+
+/** True when `harnesses/<id>` ships a `scripts/report-hook.mjs` bridge entrypoint. */
+export async function isBridgeIntegration(harnessesDir, id) {
+  const files = await readdir(join(harnessesDir, id, "scripts")).catch(() => []);
+  return files.includes("report-hook.mjs");
+}
 
 /**
  * Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime.
@@ -29,30 +46,87 @@ export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const scripts = join(harnessesDir, entry.name, "scripts");
-    const files = await readdir(scripts).catch(() => []);
-    if (files.includes("report-hook.mjs")) ids.push(entry.name);
+    if (await isBridgeIntegration(harnessesDir, entry.name)) ids.push(entry.name);
   }
   return ids.toSorted();
 }
 
-export async function syncShared() {
+/**
+ * True when `harnesses/<id>` is a standalone package with a `package.json` and
+ * a `src/` directory, and no `scripts/report-hook.mjs` bridge entrypoint.
+ */
+export async function isInProcessIntegration(harnessesDir, id) {
+  const directory = join(harnessesDir, id);
+  const files = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  if (!files.some((file) => file.isFile() && file.name === "package.json")) return false;
+  if (!files.some((file) => file.isDirectory() && file.name === "src")) return false;
+  return !(await isBridgeIntegration(harnessesDir, id));
+}
+
+/**
+ * Every `harnesses/<id>` In-Process Integration. Pass `harnessesDir` to inspect
+ * a fixture tree.
+ */
+export async function inProcessIntegrations(harnessesDir = HARNESSES_DIR) {
+  const entries = await readdir(harnessesDir, { withFileTypes: true });
+  const ids = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (await isInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
+  }
+  return ids.toSorted();
+}
+
+async function copyModules({ rootDir, sharedDir, target, modules, written }) {
+  await mkdir(target, { recursive: true });
+  for (const name of modules) {
+    const source = join(sharedDir, name);
+    await readFile(source); // fail loudly when a canonical module is missing
+    await copyFile(source, join(target, name));
+    written.push(relative(rootDir, join(target, name)).split(sep).join("/"));
+  }
+}
+
+/**
+ * Sync both runtime tiers. Pass `rootDir`, `sharedDir`, and `harnessesDir` to
+ * exercise a disposable fixture tree instead of this repository.
+ *
+ * @param {{ rootDir?: string, sharedDir?: string, harnessesDir?: string }} [options]
+ */
+export async function syncShared({
+  rootDir = ROOT,
+  sharedDir = join(rootDir, "shared"),
+  harnessesDir = join(rootDir, "harnesses"),
+} = {}) {
   const written = [];
-  for (const id of await bridgeIntegrations()) {
-    const target = join(HARNESSES_DIR, id, "scripts");
-    await mkdir(target, { recursive: true });
-    for (const name of SHARED_MODULES) {
-      const source = join(SHARED_DIR, name);
-      await readFile(source); // fail loudly when a canonical module is missing
-      await copyFile(source, join(target, name));
-      written.push(`harnesses/${id}/scripts/${name}`);
-    }
+  for (const id of await bridgeIntegrations(harnessesDir)) {
+    await copyModules({
+      rootDir,
+      sharedDir,
+      target: join(harnessesDir, id, "scripts"),
+      modules: SHARED_MODULES,
+      written,
+    });
+  }
+  for (const id of await inProcessIntegrations(harnessesDir)) {
+    await copyModules({
+      rootDir,
+      sharedDir,
+      target: join(harnessesDir, id, "src", "shared"),
+      modules: IN_PROCESS_SHARED_MODULES,
+      written,
+    });
   }
   return written;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const bridges = await bridgeIntegrations();
+  const inProcess = await inProcessIntegrations();
   const written = await syncShared();
   for (const path of written) console.log(`synced ${path}`);
-  console.log(`${written.length} files synced across ${written.length / SHARED_MODULES.length} Bridge Integrations.`);
+  console.log(
+    `${written.length} files synced across ${bridges.length} Bridge Integrations`
+      + ` and ${inProcess.length} In-Process Integrations.`,
+  );
 }

@@ -2,7 +2,7 @@
 
 Installable bundles that connect AI coding harnesses to [Orrery](https://github.com/forge-orbit/orrery) — self-hosted project management for teams of humans and AI agents.
 
-Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy.
+Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy. Wave 2 **In-Process Integrations** (`Pi`, `OpenCode V2`) load directly inside the Harness's native SDK runtime, registering remote Streamable HTTP `/mcp` and a native `orrery_wait_for_input` tool with zero external runtime dependencies.
 
 ## Supported Harnesses
 
@@ -15,11 +15,11 @@ Every **Bridge Integration** translates a **Harness**'s native lifecycle events 
 | **Gemini CLI** | Bridge Integration | Ready | Gemini CLI extension (clone or release archive) | [`harnesses/gemini-cli/`](harnesses/gemini-cli/) |
 | **Google Antigravity** | Bridge Integration | Ready | Antigravity plugin | [`harnesses/antigravity/`](harnesses/antigravity/) |
 | **Devin Cloud** | Cloud MCP Integration | Ready | Devin Customize remote MCP + skill | [`harnesses/devin-cloud/`](harnesses/devin-cloud/) |
-| **Pi** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
-| **OpenCode** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
+| **Pi** | In-Process Integration | Ready | npm (`@forge-orbit/pi-orrery`) / `pi install` | [`harnesses/pi/`](harnesses/pi/) |
+| **OpenCode (V2)** | In-Process Integration | Ready | npm (`@forge-orbit/opencode-orrery`) / `opencode plugin add` | [`harnesses/opencode/`](harnesses/opencode/) |
 | **Hermes** | In-Process Integration | Planned (Wave 3) | PyPI | _coming soon_ |
 
-All six Bridge Integrations require Node.js 22+ on the machine running the Harness and have zero external npm dependencies. Devin Cloud is a remote `/mcp` connection and installs nothing locally.
+All six Bridge Integrations and both Wave 2 In-Process Integrations require Node.js 22+ on the machine running the Harness and have zero external runtime npm dependencies (Pi and OpenCode consume host-provided `peerDependencies`). Devin Cloud is a remote `/mcp` connection and installs nothing locally.
 
 ## Credentials & Prerequisites
 
@@ -144,6 +144,29 @@ Devin Cloud has no local hooks or stdio proxy; the bundled `orrery-workflow` ski
 
 See [`harnesses/devin-cloud/README.md`](harnesses/devin-cloud/README.md).
 
+### Pi (`@forge-orbit/pi-orrery`)
+
+```sh
+pi install npm:@forge-orbit/pi-orrery
+# or from a local checkout:
+pi install ./harnesses/pi
+```
+
+Use a global install (without `-l`) so Project Trust does not block the package across repositories. The In-Process Integration reports lifecycle events fire-and-forget (with a bounded flush on `session_shutdown`), registers Orrery's remote `/mcp` endpoint with `exposure: "direct"`, and exposes native `orrery_wait_for_input`.
+
+See [`harnesses/pi/README.md`](harnesses/pi/README.md).
+
+### OpenCode V2 (`@forge-orbit/opencode-orrery`)
+
+```sh
+opencode plugin add @forge-orbit/opencode-orrery
+# or reference ./harnesses/opencode in opencode.json
+```
+
+The In-Process Integration subscribes non-blockingly to OpenCode V2's session event stream (with multi-location deduplication and full parent/child subagent correlation), registers Orrery's Streamable HTTP `/mcp` server (`oauth: false`, `codemode: false`), and exposes native `orrery_wait_for_input`. In addition to environment and `config.json` Credential Sources, OpenCode also supports per-plugin `options` in `opencode.json` (`{env:...}` / `{file:...}`) under the same strict non-mixing rules.
+
+See [`harnesses/opencode/README.md`](harnesses/opencode/README.md).
+
 ## Inbox replies
 
 When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed Integration waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the Harness can call again in the same turn. Keep the Harness running while waiting; if you exit it, resume the conversation to continue.
@@ -167,7 +190,7 @@ Requires Node.js 22+ and zero external dependencies.
 pnpm test        # or: npm test
 ```
 
-The Bridge Integrations share three canonical runtime modules in `shared/` (`credentials.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`). Each Integration carries a verbatim copy in its `scripts/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
+The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; In-Process Integrations receive the three modules they import). Each Integration carries a verbatim copy in its `scripts/` or `src/shared/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
 
 ```sh
 pnpm sync:shared
@@ -196,14 +219,18 @@ Verify the inbox wait and claim-lease fence across every bundled bridge:
 node .agents/skills/verify-inbox-claim/scripts/check.mjs
 ```
 
-The checker requires 432 traces per Bridge Integration (all six). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
+The checker requires 432 traces per Bridge Integration and per synced `shared/inbox-wait.mjs` (including every In-Process Integration copy). The full test suite runs the same packaged MCP and lifecycle-hook contracts against loopback mock Orrery servers, with no network access or package install step.
 
-Run the fresh-install smoke test before releasing. It needs Codex and Claude Code CLI sign-in, a disposable Orrery instance with a scoped agent key, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package into a temporary marketplace, drives real MCP and inbox calls, checks lifecycle reporting, and removes the temporary installs.
+Run the fresh-install smoke test before releasing. It needs the Codex and Claude Code CLIs signed in, a disposable Orrery instance with a scoped agent key file, and a file containing the test human's `email` and `password` as JSON. The command installs each checkout package through its own CLI when available, drives real MCP and inbox calls across Codex, Claude Code, Antigravity, Cursor, Devin, Gemini CLI, and Devin Cloud, checks lifecycle reporting, and removes the temporary installs. You do not need the optional harness CLIs installed: a missing CLI takes a package-only path that validates its manifest and runs its packaged hook and MCP commands against the disposable server. Set `ORRERY_SMOKE_PACKAGE_ONLY=all` to force that path for every optional harness.
 
 ```sh
+export ORRERY_URL=http://localhost:PORT
+export ORRERY_API_KEY_FILE=/path/to/scoped-agent.key
 export ORRERY_SMOKE_HUMAN_FILE=/path/to/disposable/human.json
 pnpm run smoke:installed WORKSPACE_ID PROJECT_ID
 ```
+
+The `Installed-package coverage` table records each dimension as `pass`, `package`, `registration`, `artifact`, or `explicit`. `package` means the CLI was absent or skipped and the packaged hook/MCP commands were exercised directly. The other non-`pass` levels are used when a provider quota, account policy, or missing login blocks the model path; they are not install failures.
 
 ## License
 

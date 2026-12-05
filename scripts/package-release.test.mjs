@@ -17,7 +17,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { packageRelease } from "./package-release.mjs";
-import { SHARED_MODULES } from "./sync-shared.mjs";
+import {
+  IN_PROCESS_SHARED_MODULES,
+  SHARED_MODULES,
+  inProcessIntegrations,
+  syncShared,
+} from "./sync-shared.mjs";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const BRIDGE_INTEGRATIONS = [
@@ -28,7 +33,33 @@ const BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
-const ALL_INTEGRATIONS = [...BRIDGE_INTEGRATIONS, "devin-cloud"].toSorted();
+const IN_PROCESS_INTEGRATIONS = {
+  opencode: {
+    name: "@forge-orbit/opencode-orrery",
+    type: "module",
+    entry: "src/index.mjs",
+    types: "src/index.d.ts",
+    test: "src/index.test.mjs",
+    peerDependencies: { "@opencode/plugin": "*" },
+  },
+  pi: {
+    name: "@forge-orbit/pi-orrery",
+    type: "module",
+    entry: "src/index.mjs",
+    types: "src/index.d.ts",
+    test: "src/index.test.mjs",
+    peerDependencies: {
+      "@earendil-works/pi-coding-agent": "*",
+      typebox: "*",
+    },
+    pi: { extensions: ["./src/index.mjs"] },
+  },
+};
+const ALL_INTEGRATIONS = [
+  ...BRIDGE_INTEGRATIONS,
+  "devin-cloud",
+  ...Object.keys(IN_PROCESS_INTEGRATIONS),
+].toSorted();
 const MANIFEST_FILES = {
   antigravity: "plugin.json",
   "claude-code": ".claude-plugin/plugin.json",
@@ -294,6 +325,93 @@ async function writeFixtureRepo(t, {
   return root;
 }
 
+/** A disposable In-Process Integration fixture with no bridge scripts. */
+async function writeInProcessFixtureRepo(t, {
+  drift = false,
+  executable = false,
+  shared = true,
+  files = {},
+} = {}) {
+  const root = await mkdtemp(join(tmpdir(), "orrery-release-in-process-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "shared"), { recursive: true });
+  for (const name of new Set([...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES])) {
+    await writeFile(join(root, "shared", name), `// canonical ${name}\n`);
+  }
+  await writeFile(join(root, "package.json"),
+    `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
+
+  const fixtureRoot = join(root, "harnesses", "pi-fixture");
+  const sharedDir = join(fixtureRoot, "src", "shared");
+  await mkdir(sharedDir, { recursive: true });
+  await writeFile(join(fixtureRoot, "package.json"), `${JSON.stringify({
+    name: "@forge-orbit/pi-fixture-orrery",
+    version: "9.9.9",
+    type: "module",
+    peerDependencies: { "@pi/sdk": "*" },
+  }, null, 2)}\n`);
+  await writeFile(join(fixtureRoot, "src", "index.mjs"),
+    'import { deliverReport } from "./shared/hook-runtime.mjs";\nexport { deliverReport };\n');
+  await writeFile(join(fixtureRoot, "src", "index.test.mjs"),
+    'import { test } from "node:test";\ntest("fixture", () => {});\n');
+  if (shared) {
+    for (const name of IN_PROCESS_SHARED_MODULES) {
+      const contents = drift && name === "inbox-wait.mjs"
+        ? "// drifted copy\n"
+        : `// canonical ${name}\n`;
+      await writeFile(join(sharedDir, name), contents);
+    }
+  }
+  await chmod(join(fixtureRoot, "src", "index.mjs"), executable ? 0o755 : 0o644);
+  for (const [relativePath, contents] of Object.entries(files)) {
+    const destination = join(fixtureRoot, relativePath);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, contents);
+  }
+  return root;
+}
+
+/** A disposable repo with one Integration of each runtime model. */
+async function writeMixedFixtureRepo(t) {
+  const root = await mkdtemp(join(tmpdir(), "orrery-release-mixed-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const modules = new Set([...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]);
+  await mkdir(join(root, "shared"), { recursive: true });
+  for (const name of modules) {
+    await writeFile(join(root, "shared", name), `// canonical ${name}\n`);
+  }
+  await writeFile(join(root, "package.json"),
+    `${JSON.stringify({ name: "fixture", version: "9.9.9", private: true }, null, 2)}\n`);
+
+  const bridgeRoot = join(root, "harnesses", "bridge-fixture");
+  await mkdir(join(bridgeRoot, "scripts"), { recursive: true });
+  await writeFile(join(bridgeRoot, "scripts", "report-hook.mjs"), "// fixture hook\n");
+  for (const name of SHARED_MODULES) {
+    await writeFile(join(bridgeRoot, "scripts", name), `// canonical ${name}\n`);
+  }
+
+  const inProcessRoot = join(root, "harnesses", "in-process-fixture");
+  await mkdir(join(inProcessRoot, "src", "shared"), { recursive: true });
+  await writeFile(join(inProcessRoot, "package.json"), `${JSON.stringify({
+    name: "@forge-orbit/in-process-fixture",
+    version: "9.9.9",
+    type: "module",
+  }, null, 2)}\n`);
+  await writeFile(join(inProcessRoot, "src", "index.mjs"), "export const ready = true;\n");
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    await writeFile(join(inProcessRoot, "src", "shared", name), `// canonical ${name}\n`);
+  }
+
+  const cloudRoot = join(root, "harnesses", "cloud-fixture");
+  await mkdir(join(cloudRoot, ".devin-plugin"), { recursive: true });
+  await writeFile(join(cloudRoot, ".devin-plugin", "plugin.json"), `${JSON.stringify({
+    name: "orrery-cloud",
+    version: "9.9.9",
+    platforms: ["cloud"],
+  }, null, 2)}\n`);
+  return root;
+}
+
 test("release packaging stages, archives, and runs every Integration outside the repo", {
   timeout: 120_000,
 }, async (t) => {
@@ -306,9 +424,14 @@ test("release packaging stages, archives, and runs every Integration outside the
   const release = await packageRelease({ outDir });
   const repoVersion = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8")).version;
 
-  await t.test("stages all seven Integrations and writes matching checksums", async () => {
+  await t.test("stages every Integration and writes matching checksums", async () => {
+    const expectedInProcess = Object.keys(IN_PROCESS_INTEGRATIONS).toSorted();
     assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
     assert.deepEqual(release.bridges, BRIDGE_INTEGRATIONS);
+    assert.deepEqual(release.inProcess, expectedInProcess);
+    for (const id of expectedInProcess) {
+      assert.equal(release.kinds[id], "in-process", `${id} must be classified in-process`);
+    }
     assert.equal(release.version, repoVersion);
 
     const sums = parseChecksums(await readFile(join(outDir, "SHA256SUMS"), "utf8"));
@@ -417,6 +540,35 @@ test("release packaging stages, archives, and runs every Integration outside the
 
       const readme = await readFile(join(bundleDir, "README.md"), "utf8");
       assert.ok(readme.trim().length > 0, `${id} staged README.md is empty`);
+    }
+
+    for (const [id, expected] of Object.entries(IN_PROCESS_INTEGRATIONS)) {
+      const bundleDir = join(outDir, "bundles", id);
+      const manifest = JSON.parse(await readFile(join(bundleDir, "package.json"), "utf8"));
+      assert.equal(manifest.name, expected.name, `${id} package name`);
+      assert.equal(manifest.version, repoVersion, `${id} package version`);
+      assert.equal(manifest.type, expected.type);
+      assert.deepEqual(manifest.peerDependencies, expected.peerDependencies);
+      if (expected.pi !== undefined) assert.deepEqual(manifest.pi, expected.pi);
+      assert.equal(Object.hasOwn(manifest, "dependencies"), false);
+
+      for (const asset of [
+        expected.entry,
+        expected.types,
+        ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+        "README.md",
+      ]) {
+        assert.ok(existsSync(join(bundleDir, asset)), `${id} is missing ${asset}`);
+      }
+      assert.ok(!existsSync(join(bundleDir, expected.test)),
+        `the ${id} unit tests must never be staged`);
+      for (const name of IN_PROCESS_SHARED_MODULES) {
+        assert.deepEqual(
+          await readFile(join(bundleDir, "src", "shared", name)),
+          await readFile(join(REPO_ROOT, "shared", name)),
+          `the staged ${id} shared core drifted at ${name}`,
+        );
+      }
     }
   });
 
@@ -586,4 +738,116 @@ test("the drift guard accepts a synced fixture and archives executable bits", as
   const entry = entries.find(({ path }) => path === "scripts/report-hook.mjs");
   assert.ok(entry, "the executable script must be archived");
   assert.equal(entry.mode & 0o111, 0o111, "the executable bit must survive archiving");
+});
+
+test("an In-Process Integration is discovered, synced, parity-checked, and staged without its tests", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, { executable: true, shared: false });
+  const discovered = await inProcessIntegrations(join(root, "harnesses"));
+  assert.deepEqual(discovered, ["pi-fixture"]);
+
+  const written = await syncShared({ rootDir: root });
+  assert.deepEqual(written, IN_PROCESS_SHARED_MODULES.map((name) => `harnesses/pi-fixture/src/shared/${name}`));
+  for (const name of IN_PROCESS_SHARED_MODULES) {
+    assert.deepEqual(
+      await readFile(join(root, "harnesses", "pi-fixture", "src", "shared", name)),
+      await readFile(join(root, "shared", name)),
+      `syncShared must copy ${name} verbatim`,
+    );
+  }
+
+  const outDir = await absentOutput(t, "orrery-release-in-process-out-");
+  const release = await packageRelease({ root, outDir });
+  assert.deepEqual(release.integrations, ["pi-fixture"]);
+  assert.deepEqual(release.bridges, []);
+  assert.deepEqual(release.inProcess, ["pi-fixture"]);
+  assert.equal(release.kinds["pi-fixture"], "in-process");
+
+  const bundleDir = join(outDir, "bundles", "pi-fixture");
+  const staged = (await walkFiles(bundleDir)).map((file) =>
+    relative(bundleDir, file).split(sep).join("/"));
+  for (const expected of [
+    "package.json",
+    "src/index.mjs",
+    ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+  ]) {
+    assert.ok(staged.includes(expected), `${expected} was not staged`);
+  }
+  assert.ok(!staged.includes("src/index.test.mjs"), "in-process tests must never be staged");
+  assert.equal((await stat(join(bundleDir, "src", "index.mjs"))).mode & 0o777, 0o755);
+
+  const archived = parseTar(gunzipSync(await readFile(release.archives[0].path)))
+    .map(({ path }) => path);
+  assert.ok(archived.includes("package.json"));
+  assert.ok(archived.includes("src/shared/inbox-wait.mjs"));
+  assert.ok(!archived.includes("src/index.test.mjs"), "in-process tests must never be archived");
+});
+
+test("the packager refuses a drifted In-Process shared core before staging", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, { drift: true });
+  const outDir = await absentOutput(t, "orrery-release-in-process-drift-out-");
+
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /drifted|shared runtime/i,
+  );
+  assert.equal(existsSync(outDir), false,
+    "the packager must not create an output directory on in-process drift");
+});
+
+test("release kinds cover bridge, cloud, and in-process Integrations", async (t) => {
+  const root = await writeMixedFixtureRepo(t);
+  const outDir = await absentOutput(t, "orrery-release-mixed-out-");
+  const release = await packageRelease({ root, outDir });
+
+  assert.deepEqual(release.integrations,
+    ["bridge-fixture", "cloud-fixture", "in-process-fixture"]);
+  assert.deepEqual(release.kinds, {
+    "bridge-fixture": "bridge",
+    "cloud-fixture": "cloud",
+    "in-process-fixture": "in-process",
+  });
+  assert.deepEqual(release.bridges, ["bridge-fixture"]);
+  assert.deepEqual(release.inProcess, ["in-process-fixture"]);
+});
+
+test("the packager accepts nested intra-bundle references, including .d.ts files", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, {
+    files: {
+      "src/nested/helper.mjs": 'import "../shared/credentials.mjs";\nexport const ready = true;\n',
+      "src/nested/types.d.ts": 'export * from "../shared/hook-runtime.mjs";\n',
+    },
+  });
+  const outDir = await absentOutput(t, "orrery-release-nested-ok-out-");
+  const release = await packageRelease({ root, outDir });
+  const bundleDir = join(outDir, "bundles", "pi-fixture");
+  assert.ok(existsSync(join(bundleDir, "src", "nested", "helper.mjs")));
+  assert.ok(existsSync(join(bundleDir, "src", "nested", "types.d.ts")));
+  const archived = parseTar(gunzipSync(await readFile(release.archives[0].path)))
+    .map(({ path }) => path);
+  assert.ok(archived.includes("src/nested/helper.mjs"));
+  assert.ok(archived.includes("src/nested/types.d.ts"));
+});
+
+test("the packager rejects .d.ts and nested imports that climb above the bundle root", async (t) => {
+  const root = await writeInProcessFixtureRepo(t, {
+    files: {
+      "src/types.d.ts": 'export * from "../../shared/hook-runtime.mjs";\n',
+    },
+  });
+  const outDir = await absentOutput(t, "orrery-release-types-escape-out-");
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /outside its bundle/i,
+  );
+
+  const rootFile = await writeInProcessFixtureRepo(t, {
+    files: {
+      "escape.mjs": 'import "../shared/credentials.mjs";\n',
+    },
+  });
+  const rootOut = await absentOutput(t, "orrery-release-root-escape-out-");
+  await assert.rejects(
+    packageRelease({ root: rootFile, outDir: rootOut }),
+    /outside its bundle/i,
+  );
 });

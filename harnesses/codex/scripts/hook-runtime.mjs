@@ -128,21 +128,75 @@ function timeoutMs(env, fallback) {
   return Number.isFinite(configured) && configured > 0 ? configured : fallback;
 }
 
+function mergeSignals(signal, timeoutMs) {
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? AbortSignal.timeout(timeoutMs)
+    : null;
+  if (signal && timeout) return AbortSignal.any([signal, timeout]);
+  return signal ?? timeout ?? undefined;
+}
+
 /**
  * POST one report and drain the response. Redirects are refused so a key is
- * never replayed to another origin. Resolves true only on a 2xx; throws on
+ * never replayed to another origin. Resolves true only on a 2xx and throws on
  * transport failure so each caller decides how to report it.
  */
-async function sendReport(url, key, report, { fetchImpl, timeout }) {
+async function sendReport(url, key, report, { fetchImpl, timeout, signal }) {
   const response = await fetchImpl(url, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
     body: JSON.stringify(report),
     redirect: "error",
-    signal: AbortSignal.timeout(timeout),
+    signal: mergeSignals(signal, timeout),
   });
   await response.text?.();
   return response.ok === true;
+}
+
+/**
+ * POST one report with an in-process caller's credentials and cancellation.
+ *
+ * Supports an explicit `credentials` object or `resolveCredentialsImpl`, an
+ * optional `AbortSignal`, a bounded timeout, and a custom `fetchImpl`. Redirects
+ * are refused so a key is never replayed to another origin. Returns true only
+ * on a 2xx and never throws, so an In-Process Integration can treat delivery as
+ * best-effort exactly like a lifecycle hook.
+ *
+ * @param {object} report
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.timeoutMs]
+ * @param {() => Promise<{ url: string | URL, key: string }>} [options.resolveCredentialsImpl]
+ * @param {{ url: string | URL, key: string }} [options.credentials]
+ * @param {typeof fetch} [options.fetchImpl]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {NodeJS.Platform} [options.platform]
+ * @returns {Promise<boolean>}
+ */
+export async function deliverReport(report, options = {}) {
+  try {
+    const env = options.env ?? process.env;
+    const platform = options.platform ?? process.platform;
+    const resolve = options.resolveCredentialsImpl ?? resolveCredentials;
+    const resolved = options.credentials ?? await resolve({ env, platform });
+    const rawUrl = resolved?.url instanceof URL ? resolved.url.href : resolved?.url;
+    const url = parseBaseUrl(rawUrl);
+    const key = trimmed(resolved?.key);
+    if (url === null || key === null) return false;
+    const requestedTimeout = options.timeoutMs;
+    // Never issue an unbounded fetch: invalid, zero, and negative timeouts fall
+    // back to the environment setting or the hook default.
+    const timeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? requestedTimeout
+      : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    return await sendReport(withPath(url, HOOK_PATH), key, report, {
+      fetchImpl: options.fetchImpl ?? fetch,
+      timeout,
+      signal: options.signal,
+    });
+  } catch {
+    return false;
+  }
 }
 
 /**

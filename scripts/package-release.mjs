@@ -7,8 +7,9 @@
 // an external `tar` or `zip` binary.
 //
 // Before staging it refuses to run while any Bridge Integration's bundled copy
-// of `shared/{credentials,mcp-stdio,hook-runtime}.mjs` has drifted from the
-// canonical `shared/` modules (ADR 0002).
+// of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any
+// In-Process Integration's `src/shared/` copy has drifted from the canonical
+// `shared/` modules (ADR 0002 and ADR 0004).
 //
 // Usage: `node scripts/package-release.mjs [--out <dir>]`
 import { createHash } from "node:crypto";
@@ -16,20 +17,28 @@ import { copyFile, chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { SHARED_MODULES, bridgeIntegrations } from "./sync-shared.mjs";
+import {
+  IN_PROCESS_SHARED_MODULES,
+  SHARED_MODULES,
+  bridgeIntegrations,
+  inProcessIntegrations,
+  isBridgeIntegration,
+  isInProcessIntegration,
+} from "./sync-shared.mjs";
 
 export const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 export const DEFAULT_OUT_DIR = join(ROOT, "dist", "release");
 
+/** Every Integration runtime model: bridge hooks, remote cloud, or in-process. */
+export const INTEGRATION_KINDS = Object.freeze(["bridge", "cloud", "in-process"]);
+
 /** Files and directories that never belong in a standalone bundle. */
 const EXCLUDED_FILE_NAMES = new Set([".DS_Store"]);
 const EXCLUDED_DIRECTORY_NAMES = new Set([".git", "dist", "node_modules", "coverage"]);
-/** References that only resolve inside the monorepo, never in a bundle. */
-const MONOREPO_REFERENCE_PATTERNS = [/\.\.\/shared(?:\/|\b)/, /\.\.\/\.\.\//];
 const MARKDOWN_LINK = /\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+["'][^)]*["'])?\s*\)/g;
 const MARKDOWN_REFERENCE = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
 const QUOTED_RELATIVE = /["'](\.{1,2}\/[^"'\n]*)["']/g;
-const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs"]);
+const CODE_EXTENSIONS = new Set([".cjs", ".js", ".json", ".mjs", ".ts"]);
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx"]);
 
 /** Every Integration directory under `harnesses/`, sorted by ID. */
@@ -47,41 +56,85 @@ export async function discoverBridgeIntegrations({ root = ROOT } = {}) {
   return bridgeIntegrations(join(root, "harnesses"));
 }
 
+/** Every In-Process Integration: a `package.json` + `src/` package with no bridge entrypoint. */
+export async function discoverInProcessIntegrations({ root = ROOT } = {}) {
+  return inProcessIntegrations(join(root, "harnesses"));
+}
+
 /**
- * Refuse to package while a Bridge Integration's bundled shared runtime has
- * drifted from `shared/`. Returns the canonical bytes and the bridge IDs so
- * callers can report what was checked.
+ * Classify one Integration by its runtime model. Bridge Integrations win over a
+ * package shape because bundled hook scripts are never part of an in-process
+ * package; everything without bridge scripts or an in-process package is a
+ * Cloud MCP Integration.
+ */
+export async function integrationKind(id, { root = ROOT } = {}) {
+  const harnessesDir = join(root, "harnesses");
+  if (await isBridgeIntegration(harnessesDir, id)) return "bridge";
+  if (await isInProcessIntegration(harnessesDir, id)) return "in-process";
+  return "cloud";
+}
+
+async function readCanonical(root, name) {
+  return readFile(join(root, "shared", name));
+}
+
+async function assertModulesMatch({ root, id, directory, modules, canonical }) {
+  for (const name of modules) {
+    const bundledPath = join(root, "harnesses", id, directory, name);
+    let bundled;
+    try {
+      bundled = await readFile(bundledPath);
+    } catch {
+      throw new Error(
+        `Bundled shared runtime is missing: harnesses/${id}/${directory}/${name}. `
+          + "Run `node scripts/sync-shared.mjs` before packaging.",
+      );
+    }
+    if (!bundled.equals(canonical.get(name))) {
+      throw new Error(
+        `Bundled shared runtime drifted: harnesses/${id}/${directory}/${name} `
+          + `does not match shared/${name}. Run \`node scripts/sync-shared.mjs\` before packaging.`,
+      );
+    }
+  }
+}
+
+/**
+ * Refuse to package while a bundled shared runtime has drifted from `shared/`,
+ * checking both Bridge Integrations (`scripts/`) and In-Process Integrations
+ * (`src/shared/`). Returns the discovered IDs so callers can report coverage.
  */
 export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
   const canonical = new Map();
-  for (const name of SHARED_MODULES) {
-    canonical.set(name, await readFile(join(root, "shared", name)));
+  for (const name of [...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]) {
+    if (!canonical.has(name)) canonical.set(name, await readCanonical(root, name));
   }
+
   const bridges = await discoverBridgeIntegrations({ root });
-  if (bridges.length === 0) {
-    throw new Error("No Bridge Integrations found under harnesses/*/scripts/.");
+  const inProcess = await discoverInProcessIntegrations({ root });
+  if (bridges.length === 0 && inProcess.length === 0) {
+    throw new Error("No Bridge or In-Process Integrations found under harnesses/.");
   }
   for (const id of bridges) {
-    for (const name of SHARED_MODULES) {
-      const bundledPath = join(root, "harnesses", id, "scripts", name);
-      let bundled;
-      try {
-        bundled = await readFile(bundledPath);
-      } catch {
-        throw new Error(
-          `Bundled shared runtime is missing: harnesses/${id}/scripts/${name}. `
-            + "Run `node scripts/sync-shared.mjs` before packaging.",
-        );
-      }
-      if (!bundled.equals(canonical.get(name))) {
-        throw new Error(
-          `Bundled shared runtime drifted: harnesses/${id}/scripts/${name} does not match shared/${name}. `
-            + "Run `node scripts/sync-shared.mjs` before packaging.",
-        );
-      }
-    }
+    await assertModulesMatch({
+      root, id, directory: "scripts", modules: SHARED_MODULES, canonical,
+    });
   }
-  return { bridges, modules: [...SHARED_MODULES] };
+  for (const id of inProcess) {
+    await assertModulesMatch({
+      root,
+      id,
+      directory: join("src", "shared"),
+      modules: IN_PROCESS_SHARED_MODULES,
+      canonical,
+    });
+  }
+  return {
+    bridges,
+    inProcess,
+    modules: [...SHARED_MODULES],
+    inProcessModules: [...IN_PROCESS_SHARED_MODULES],
+  };
 }
 
 /** Recursively list a bundle's files, skipping tests and monorepo scaffolding. */
@@ -134,15 +187,7 @@ function escapesBundle(relativePath, reference) {
   return resolved === ".." || resolved.startsWith("../");
 }
 
-function assertNoMonorepoReferences(text, relativePath, displayPath = relativePath) {
-  for (const pattern of MONOREPO_REFERENCE_PATTERNS) {
-    if (pattern.test(text)) {
-      throw new Error(
-        `Staged file ${displayPath} references the monorepo (${pattern}); `
-          + "a standalone bundle must not escape its own directory.",
-      );
-    }
-  }
+function assertBundleContainment(text, relativePath, displayPath = relativePath) {
   for (const reference of relativeReferences(text, relativePath)) {
     if (!escapesBundle(relativePath, reference)) continue;
     throw new Error(
@@ -165,7 +210,7 @@ async function stageBundle({ root, outDir, id }) {
     await chmod(destination, mode & 0o7777);
     const contents = await readFile(destination);
     if (looksLikeText(contents)) {
-      assertNoMonorepoReferences(
+      assertBundleContainment(
         contents.toString("utf8"),
         file.relativePath,
         `harnesses/${id}/${file.relativePath}`,
@@ -263,7 +308,9 @@ async function readVersion(root) {
  *   root: string,
  *   version: string,
  *   integrations: string[],
+ *   kinds: Record<string, "bridge" | "cloud" | "in-process">,
  *   bridges: string[],
+ *   inProcess: string[],
  *   bundles: Array<{ id: string, directory: string, files: number }>,
  *   archives: Array<{ id: string, path: string, sha256: string, bytes: number }>,
  *   checksumFile: string,
@@ -278,8 +325,12 @@ export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } =
 
   const version = await readVersion(rootDir);
   // Fail fast before creating or clearing the output directory.
-  const { bridges } = await assertSharedRuntimeParity({ root: rootDir });
+  const { bridges, inProcess } = await assertSharedRuntimeParity({ root: rootDir });
   const integrations = await discoverIntegrations({ root: rootDir });
+  const kinds = {};
+  for (const id of integrations) {
+    kinds[id] = await integrationKind(id, { root: rootDir });
+  }
 
   await rm(targetDir, { recursive: true, force: true });
   await mkdir(join(targetDir, "bundles"), { recursive: true });
@@ -309,7 +360,9 @@ export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } =
     root: rootDir,
     version,
     integrations,
+    kinds,
     bridges,
+    inProcess,
     bundles,
     archives,
     checksumFile,
@@ -343,7 +396,8 @@ async function main(argv) {
   const release = await packageRelease({ outDir });
   console.log(
     `Packaged ${release.integrations.length} Integrations v${release.version} `
-      + `(${release.bridges.length} Bridge Integrations) into ${release.outDir}`,
+      + `(${release.bridges.length} Bridge Integrations, ${release.inProcess.length} In-Process Integrations) `
+      + `into ${release.outDir}`,
   );
   for (const archive of release.archives) {
     console.log(`  ${relative(release.outDir, archive.path).split(sep).join("/")}  ${archive.sha256}`);

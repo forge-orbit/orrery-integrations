@@ -6,8 +6,8 @@ These standards apply to all code and tests in `orrery-integrations`. They work 
 
 - **Use `GLOSSARY.md` terms** (`Harness`, `Integration`, `Bridge Integration`, `In-Process Integration`, `Cloud MCP Integration`, `Credential Source`). Reserve harness-native nouns (`plugin`, `extension`) for a harness's own manifest or CLI wording.
 - **Respect ADRs explicitly.** If a change needs to deviate from an accepted ADR in `docs/adr/`, flag the conflict and amend the ADR instead of silently diverging.
-- **Keep Bridge Integrations zero-dependency on Node 22+.** Root `package.json` and `shared/*.mjs` must use only Node built-ins; `npm test` must pass with no install or build step.
-- **Edit `shared/`, never bundled copies.** All shared runtime logic lives in `shared/{credentials,mcp-stdio,hook-runtime}.mjs` and syncs into `harnesses/*/scripts/` via `pnpm sync:shared`. Per-harness `report-hook.mjs` files must stay thin pure mappers importing `./hook-runtime.mjs`.
+- **Keep Bridge and In-Process Integrations zero-dependency on Node 22+.** Root `package.json` and `shared/*.mjs` must use only Node built-ins; `npm test` must pass with no install or build step. In-Process Integrations ship `.mjs` + `.d.ts` and declare Harness SDKs only as host-provided `peerDependencies`.
+- **Edit `shared/`, never bundled copies.** All shared runtime logic lives in `shared/{credentials,inbox-wait,hook-runtime,mcp-stdio}.mjs`. `pnpm sync:shared` copies all four into every Bridge Integration's `scripts/` directory and copies `{credentials,inbox-wait,hook-runtime}.mjs` into every In-Process Integration's `src/shared/` directory. Per-harness `report-hook.mjs` files must stay thin pure mappers importing `./hook-runtime.mjs`; `mcp-stdio.mjs` imports `./inbox-wait.mjs` rather than duplicating the wait state machine.
 
 ## Credentials, Network & Hook Safety
 
@@ -26,4 +26,4 @@ These standards apply to all code and tests in `orrery-integrations`. They work 
 - **Enforce Harness env allowlists in Seam 1 tests.** When a Harness MCP config declares an `env_vars` allowlist (or sanitizer behavior), the subprocess test helper must filter child env through that allowlist so omitted variables fail CI.
 - **Prove every branch is actually reached.** Never write vacuous negative tests (for example, returning `"answered"` on the first poll in a fresh-lease test so claim inspection never runs). Assert the exact call sequence.
 - **Test outer boundaries first.** Prefer manifest-driven subprocess tests against loopback `node:http` servers (`scripts/mcp-stdio.test.mjs`, `scripts/packaged-hooks.test.mjs`, `scripts/validate-manifests.test.mjs`) over mocking internal helpers.
-- **Keep formal verification in sync.** After changing `waitForInput`, claim inspection, renewal arguments, or adding a Bridge Integration, run `node .agents/skills/verify-inbox-claim/scripts/check.mjs` and verify all 432 traces pass per bundled bridge.
+- **Keep formal verification in sync.** After changing `waitForInput`, claim inspection, renewal arguments, or adding a Bridge or In-Process Integration, run `node .agents/skills/verify-inbox-claim/scripts/check.mjs` and verify all 432 traces pass per bundled bridge and per in-process `inbox-wait.mjs` copy.

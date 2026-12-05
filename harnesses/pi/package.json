@@ -1,0 +1,26 @@
+{
+  "name": "@forge-orbit/pi-orrery",
+  "version": "0.1.2",
+  "description": "Connect Pi to Orrery: automatic run lifecycle reporting, remote /mcp tools, and a native inbox wait tool.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forge-orbit/orrery-integrations.git"
+  },
+  "keywords": ["pi-package", "orrery", "mcp"],
+  "pi": {
+    "extensions": ["./src/index.mjs"]
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": ["src", "README.md"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
