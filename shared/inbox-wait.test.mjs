@@ -606,22 +606,30 @@ test("deliverReport refuses invalid explicit credentials without fetching", asyn
 test("deliverReport keeps a bounded timeout when timeoutMs is zero, negative, or NaN", async () => {
   for (const timeoutMs of [0, -50, Number.NaN]) {
     let sawSignal;
-    const result = await Promise.race([
-      deliverReport({ event: "run_started" }, {
-        credentials: { url: "https://orrery.example.test", key: "secret-key" },
-        env: { ORRERY_HOOK_TIMEOUT_MS: "25" },
-        timeoutMs,
-        fetchImpl: (_url, { signal }) => {
-          sawSignal = signal;
-          return new Promise((_resolve, reject) => {
-            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-          });
-        },
-      }),
-      new Promise((resolve) => {
-        setTimeout(() => resolve("unbounded"), 1000).unref();
-      }),
-    ]);
+    let guard;
+    let result;
+    try {
+      result = await Promise.race([
+        deliverReport({ event: "run_started" }, {
+          credentials: { url: "https://orrery.example.test", key: "secret-key" },
+          env: { ORRERY_HOOK_TIMEOUT_MS: "25" },
+          timeoutMs,
+          fetchImpl: (_url, { signal }) => {
+            sawSignal = signal;
+            return new Promise((_resolve, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          },
+        }),
+        new Promise((resolve) => {
+          // Node 22's AbortSignal.timeout() timer is unreffed, so keep this
+          // bounded guard timer reffed and clear it in finally.
+          guard = setTimeout(() => resolve("unbounded"), 1000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(guard);
+    }
     assert.equal(result, false, `timeoutMs=${String(timeoutMs)} must fall back to a bounded timeout`);
     assert.ok(sawSignal instanceof AbortSignal);
   }

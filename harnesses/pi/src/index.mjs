@@ -203,7 +203,6 @@ export function createOrreryExtension(options = {}) {
     let timer;
     const bound = new Promise((resolve) => {
       timer = setTimeout(() => resolve(false), timeoutMs);
-      timer.unref?.();
     });
     try {
       return await Promise.race([
