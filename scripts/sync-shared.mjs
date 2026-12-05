@@ -40,17 +40,25 @@ export async function isBridgeIntegration(harnessesDir, id) {
 }
 
 /**
- * Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime.
+ * Every `harnesses/<id>` directory whose predicate returns true, sorted.
  * Pass `harnessesDir` to inspect a fixture tree instead of this repository.
  */
-export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
+async function integrationsMatching(harnessesDir, predicate) {
   const entries = await readdir(harnessesDir, { withFileTypes: true });
   const ids = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (await isBridgeIntegration(harnessesDir, entry.name)) ids.push(entry.name);
+    if (await predicate(harnessesDir, entry.name)) ids.push(entry.name);
   }
   return ids.toSorted();
+}
+
+/**
+ * Every `harnesses/<id>` directory that ships a `scripts/` bridge runtime.
+ * Pass `harnessesDir` to inspect a fixture tree instead of this repository.
+ */
+export async function bridgeIntegrations(harnessesDir = HARNESSES_DIR) {
+  return integrationsMatching(harnessesDir, isBridgeIntegration);
 }
 
 /**
@@ -90,24 +98,12 @@ export async function isInProcessIntegration(harnessesDir, id) {
  * receive the three synced modules in `src/shared/`.
  */
 export async function jsInProcessIntegrations(harnessesDir = HARNESSES_DIR) {
-  const entries = await readdir(harnessesDir, { withFileTypes: true });
-  const ids = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (await isJsInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
-  }
-  return ids.toSorted();
+  return integrationsMatching(harnessesDir, isJsInProcessIntegration);
 }
 
 /** Every Python `harnesses/<id>` In-Process Integration (for example Hermes). */
 export async function pythonInProcessIntegrations(harnessesDir = HARNESSES_DIR) {
-  const entries = await readdir(harnessesDir, { withFileTypes: true });
-  const ids = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (await isPythonInProcessIntegration(harnessesDir, entry.name)) ids.push(entry.name);
-  }
-  return ids.toSorted();
+  return integrationsMatching(harnessesDir, isPythonInProcessIntegration);
 }
 
 /**

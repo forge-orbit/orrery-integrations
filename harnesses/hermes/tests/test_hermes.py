@@ -21,6 +21,7 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
 HARNESS_DIR = Path(__file__).resolve().parents[1]
@@ -63,10 +64,14 @@ class HermeticTestCase(unittest.TestCase):
                 "HERMES_HOME",
             }:
                 os.environ.pop(name, None)
+        self._home = tempfile.TemporaryDirectory()
+        os.environ["HOME"] = self._home.name
+        os.environ["USERPROFILE"] = self._home.name
 
     def tearDown(self) -> None:
         os.environ.clear()
         os.environ.update(self._ambient)
+        self._home.cleanup()
 
 
 class MockOrrery:
@@ -401,6 +406,22 @@ class CredentialTests(HermeticTestCase):
             CREDENTIALS.with_path("https://example.com/prefix", "/api/runs/hook"),
             "https://example.com/prefix/api/runs/hook",
         )
+        # SplitResult exposes geturl(), not href.
+        self.assertEqual(
+            CREDENTIALS.with_path(urlsplit("https://example.com/prefix/"), "/mcp"),
+            "https://example.com/prefix/mcp",
+        )
+
+    def test_tilde_never_escapes_the_home_directory(self) -> None:
+        env = {"HOME": "/home/test", "USERPROFILE": "C:\\Users\\test"}
+        self.assertEqual(
+            CREDENTIALS.expand_tilde("~//etc/passwd", env, "posix"),
+            "/home/test/etc/passwd",
+        )
+        self.assertEqual(
+            CREDENTIALS.expand_tilde("~\\\\Windows\\\\System32", env, "win32"),
+            "C:\\Users\\test\\Windows\\System32",
+        )
 
     def test_unconfigured_error_has_no_implicit_localhost(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -559,6 +580,83 @@ class HookTests(HermeticTestCase):
                 model="model-1",
             )
         )
+
+    def test_delegated_post_tool_call_uses_the_parent_run(self) -> None:
+        reporter, delivered = self._reporter()
+        callbacks = self._callbacks(reporter)
+        callbacks["subagent_start"](
+            parent_session_id="root-run",
+            child_session_id="child-session",
+            child_subagent_id="subagent-1",
+            child_role="worker",
+        )
+        callbacks["post_tool_call"](
+            session_id="child-session",
+            conversation_id="root-run",
+            model="model-1",
+        )
+        self.assertTrue(reporter.flush(2.0))
+        self.assertEqual([report["event"] for report in delivered], ["child_started", "run_heartbeat"])
+        heartbeat = delivered[-1]
+        self.assertEqual(heartbeat["runKey"]["nativeSessionId"], "root-run")
+        self.assertNotIn("agentId", heartbeat)
+
+    def test_post_tool_call_correlates_on_conversation_id_across_compression(self) -> None:
+        reporter, delivered = self._reporter()
+        callbacks = self._callbacks(reporter)
+        callbacks["post_tool_call"](
+            session_id="compressed-session",
+            conversation_id="conversation-root",
+            model="model-1",
+        )
+        self.assertTrue(reporter.flush(2.0))
+        self.assertEqual(delivered[0]["event"], "run_heartbeat")
+        self.assertEqual(
+            delivered[0]["runKey"]["nativeSessionId"],
+            "conversation-root",
+        )
+        self.assertNotIn("run_started", [report["event"] for report in delivered])
+
+    def test_child_post_tool_call_uses_the_remembered_parent_without_conversation_id(self) -> None:
+        reporter, delivered = self._reporter()
+        callbacks = self._callbacks(reporter)
+        callbacks["subagent_start"](
+            parent_session_id="root-run",
+            child_session_id="child-session",
+            child_role="worker",
+        )
+        callbacks["post_tool_call"](session_id="child-session", conversation_id="", model="m")
+        self.assertTrue(reporter.flush(2.0))
+        self.assertEqual(delivered[-1]["runKey"]["nativeSessionId"], "root-run")
+
+    def test_subagent_stop_accepts_child_subagent_id(self) -> None:
+        reporter, delivered = self._reporter()
+        callbacks = self._callbacks(reporter)
+        callbacks["subagent_stop"](
+            parent_session_id="parent-session",
+            child_subagent_id="subagent-1",
+            child_role="explorer",
+        )
+        self.assertTrue(reporter.flush(2.0))
+        self.assertEqual(delivered[0]["event"], "child_ended")
+        self.assertEqual(delivered[0]["runKey"]["nativeSessionId"], "parent-session")
+        self.assertEqual(delivered[0]["agentId"], "subagent-1")
+
+    def test_reporter_reads_os_environ_at_delivery_time(self) -> None:
+        def responder(record):
+            return 200, {"Content-Type": "application/json"}, "{}"
+
+        with MockOrrery(responder) as server:
+            reporter = HOOKS.HookReporter()
+            self.addCleanup(reporter.close)
+            callbacks = self._callbacks(reporter)
+            # Simulates a host loading ~/.hermes/.env after register(ctx).
+            os.environ["ORRERY_URL"] = server.base_url
+            os.environ["ORRERY_API_KEY"] = DISK_KEY
+            callbacks["on_session_start"](session_id="session-1")
+            self.assertTrue(reporter.flush(2.0))
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(server.requests[0]["headers"]["Authorization"], f"Bearer {DISK_KEY}")
 
     def test_child_pre_llm_call_heartbeats_the_parent_run(self) -> None:
         reporter, delivered = self._reporter()
@@ -746,6 +844,10 @@ class WaitToolTests(HermeticTestCase):
             )
         return json.loads(raw), server.requests
 
+    @staticmethod
+    def _sequence(requests) -> list[str]:
+        return [mcp_name(record) for record in requests]
+
     def test_json_response_returns_an_answered_question(self) -> None:
         def responder(record):
             self.assertEqual(mcp_name(record), "list_issue_questions")
@@ -808,15 +910,26 @@ class WaitToolTests(HermeticTestCase):
 
     def test_unparseable_lease_renews(self) -> None:
         responder, _calls = self._renewal_sequence("not-a-date")
-        _result, requests = self._wait(responder)
+        result, requests = self._wait(responder)
         self.assertEqual(
-            [mcp_name(record) for record in requests].count("renew_claim"), 1
+            self._sequence(requests),
+            [
+                "list_issue_questions",
+                "resume_work_session",
+                "renew_claim",
+                "list_issue_questions",
+            ],
         )
+        self.assertEqual(result["structuredContent"]["question"]["status"], "answered")
 
     def test_fresh_lease_does_not_renew(self) -> None:
         responder, _calls = self._renewal_sequence("2099-01-01T00:00:00Z")
-        _result, requests = self._wait(responder)
-        self.assertNotIn("renew_claim", [mcp_name(record) for record in requests])
+        result, requests = self._wait(responder)
+        self.assertEqual(
+            self._sequence(requests),
+            ["list_issue_questions", "resume_work_session", "list_issue_questions"],
+        )
+        self.assertEqual(result["structuredContent"]["question"]["status"], "answered")
 
     def test_stop_requested_skips_renewal(self) -> None:
         calls = {"list": 0}
@@ -831,7 +944,10 @@ class WaitToolTests(HermeticTestCase):
 
         result, requests = self._wait(responder)
         self.assertTrue(result["structuredContent"]["stopRequested"])
-        self.assertNotIn("renew_claim", [mcp_name(record) for record in requests])
+        self.assertEqual(
+            self._sequence(requests),
+            ["list_issue_questions", "resume_work_session"],
+        )
 
     def test_replacement_session_is_rejected_before_renewal(self) -> None:
         def responder(record):
@@ -987,6 +1103,44 @@ class SetupCliTests(HermeticTestCase):
         updated = SETUP_CLI.update_config_text("mcp_servers: {}\n")
         self.assertIn("mcp_servers:\n  orrery:", updated)
 
+    def test_inline_orrery_entry_is_replaced_without_a_duplicate(self) -> None:
+        for inline in ("orrery: {}", "orrery: {url: https://old.example/mcp}"):
+            original = (
+                "mcp_servers:\n"
+                f"  {inline}\n"
+                "  other:\n"
+                "    url: https://other.example/mcp\n"
+            )
+            updated = SETUP_CLI.update_config_text(original)
+            self.assertEqual(updated.count("  orrery:"), 1, inline)
+            self.assertNotIn(inline, updated)
+            self.assertIn('url: "${ORRERY_URL}/mcp"', updated)
+            self.assertIn("other:\n    url: https://other.example/mcp", updated)
+
+    def test_insertion_stays_before_comments_for_the_next_top_level_key(self) -> None:
+        original = (
+            "mcp_servers:\n"
+            "  other:\n"
+            "    url: https://other.example/mcp\n"
+            "# This comment documents plugins, not mcp_servers.\n"
+            "plugins:\n"
+            "  enabled:\n"
+            "    - orrery\n"
+        )
+        updated = SETUP_CLI.update_config_text(original)
+        lines = updated.splitlines()
+        self.assertLess(lines.index("  orrery:"), lines.index("# This comment documents plugins, not mcp_servers."))
+        comment_index = lines.index("# This comment documents plugins, not mcp_servers.")
+        self.assertEqual(lines[comment_index + 1], "plugins:")
+
+    def test_bare_hermes_orrery_prints_help(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = SETUP_CLI.main([])
+        self.assertEqual(exit_code, 2)
+        self.assertIn("usage: hermes orrery", output.getvalue())
+        self.assertIn("setup", output.getvalue())
+
     def test_inline_non_empty_mapping_is_refused(self) -> None:
         with self.assertRaises(SETUP_CLI.SetupError):
             SETUP_CLI.update_config_text("mcp_servers: {orrery: {url: x}}\n")
@@ -1039,6 +1193,15 @@ class PackagingTests(HermeticTestCase):
             manifest["project"]["entry-points"]["hermes_agent.plugins"],
             {"orrery": "orrery_hermes:register"},
         )
+
+    def test_version_lives_in_one_python_module(self) -> None:
+        self.assertIn('__version__ = "0.1.2"', (HARNESS_DIR / "version.py").read_text(encoding="utf-8"))
+        for name in ("__init__.py", "setup_cli.py"):
+            self.assertNotIn(
+                "0.1.2",
+                (HARNESS_DIR / name).read_text(encoding="utf-8"),
+                f"{name} must import version.py instead of duplicating the version",
+            )
 
     def test_runtime_source_imports_only_the_standard_library_and_itself(self) -> None:
         standard = set(sys.stdlib_module_names)

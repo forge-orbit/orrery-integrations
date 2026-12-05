@@ -2,7 +2,7 @@
 
 Native **In-Process Integration** for [Hermes Agent](https://github.com/NousResearch/hermes-agent). It reports lifecycle transitions to Orrery, exposes the native `orrery_wait_for_input` tool, and can wire Orrery's Streamable HTTP `/mcp` server into Hermes.
 
-Requires Python 3.10+ and **no third-party packages** at runtime. Hermes loads the plugin in-process, so there is no stdio proxy and no background subprocess.
+Requires Python 3.10+ and **no third-party packages** at runtime. Hermes loads the Integration in-process, so there is no stdio proxy and no background subprocess.
 
 ## Install
 
@@ -32,7 +32,7 @@ hermes plugins validate ./harnesses/hermes
 hermes plugins doctor ./harnesses/hermes
 ```
 
-`--enable` writes the plugin to `plugins.enabled` in the active profile's `config.yaml`. To enable an existing install later, run `hermes plugins enable orrery`.
+`--enable` adds the Integration to `plugins.enabled` in the active profile's `config.yaml`. To enable an existing install later, run `hermes plugins enable orrery`.
 
 ## Connect Hermes to Orrery MCP
 
@@ -66,7 +66,7 @@ The bundled native `orrery_wait_for_input` tool does **not** require `mcp_server
 
 ## Credentials
 
-The plugin follows the repository-wide **Credential Source** contract (ADR 0001): it reads exactly one origin and never mixes the two.
+The Integration follows the repository-wide **Credential Source** contract (ADR 0001): it reads exactly one origin and never mixes the two.
 
 ### Environment source
 
@@ -82,7 +82,7 @@ Set `ORRERY_URL` and either `ORRERY_API_KEY` / `ORRERY_AGENT_KEY` or their `_FIL
 
 ### Local `config.json` source
 
-When no Orrery variable is set, the plugin resolves one path by strict precedence and does not fall through from a configured higher-precedence path:
+When no Orrery variable is set, the Integration resolves one path by strict precedence and does not fall through from a configured higher-precedence path:
 
 1. `ORRERY_CONFIG_FILE`
 2. `$XDG_CONFIG_HOME/orrery/config.json`
@@ -101,10 +101,10 @@ When no Orrery variable is set, the plugin resolves one path by strict precedenc
 
 ## Non-blocking privacy guarantee
 
-- **Allowlisted metadata only.** Hooks report event names, session/subagent IDs, timestamps, and optional model/version strings. `pre_llm_call` carries `user_message` and `conversation_history`, and `post_tool_call` carries `args` and `result`; the plugin never reads, logs, or transmits any of them. Subagent goals, summaries, and tool-call history are ignored for the same reason.
+- **Allowlisted metadata only.** Hooks report event names, session/subagent IDs, timestamps, and optional model/version strings. `pre_llm_call` carries `user_message` and `conversation_history`, and `post_tool_call` carries `args` and `result`; the Integration never reads, logs, or transmits any of them. Subagent goals, summaries, and tool-call history are ignored for the same reason.
 - **Off the agent loop.** Each callback only enqueues a report on a bounded queue. A daemon worker performs the HTTP POST with a short timeout. A stalled or unreachable Orrery server cannot delay a turn or tool call, and a full queue drops reports instead of blocking.
 - **Bounded teardown.** `on_session_finalize` flushes pending reports for at most 1.5 seconds, so quitting is never held hostage by a slow server.
-- **No fail-closed policy hooks.** The plugin never registers `pre_tool_call`; Hermes fails that hook closed on timeout or error, which could block every tool. It registers only observer/turn hooks.
+- **No fail-closed policy hooks.** The Integration never registers `pre_tool_call`; Hermes fails that hook closed on timeout or error, which could block every tool. It registers only observer/turn hooks.
 - **Redacted diagnostics.** Credential-shaped strings are removed from any error returned by `orrery_wait_for_input`.
 - **Redirect refusal.** Every `/mcp` and `/api/runs/hook` request refuses HTTP 3xx responses so a bearer token is never replayed to another origin.
 

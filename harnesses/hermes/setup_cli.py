@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
+from .version import __version__
+
 __all__ = [
     "SETUP_BLOCK",
     "SetupError",
@@ -30,18 +32,9 @@ __all__ = [
     "update_config_text",
 ]
 
-SETUP_BLOCK = (
-    "mcp_servers:\n"
-    "  orrery:\n"
-    '    url: "${ORRERY_URL}/mcp"\n'
-    "    headers:\n"
-    '      Authorization: "Bearer ${ORRERY_API_KEY}"\n'
-    "    timeout: 300\n"
-)
-
 _TOP_LEVEL = re.compile(r"^(?P<key>[A-Za-z0-9_.-]+)\s*:(?P<value>.*)$")
 _COMMENT = re.compile(r"^(\s*)#")
-_ORRERY_KEY = re.compile(r"^(?P<indent>[ \t]+)orrery\s*:\s*(?:#.*)?$")
+_ORRERY_KEY = re.compile(r"^(?P<indent>[ \t]+)orrery\s*:.*$")
 
 
 class SetupError(RuntimeError):
@@ -71,6 +64,9 @@ def _server_lines(indent: str) -> list[str]:
         f'{indent}    Authorization: "Bearer ${{ORRERY_API_KEY}}"',
         f"{indent}  timeout: 300",
     ]
+
+
+SETUP_BLOCK = "mcp_servers:\n" + "\n".join(_server_lines("  ")) + "\n"
 
 
 def render_setup_block() -> str:
@@ -158,7 +154,8 @@ def update_config_text(text: str) -> str:
     if orrery_index is None:
         insert_at = index + 1
         for position in range(index + 1, end):
-            if not _is_ignorable(lines[position]) or lines[position].strip():
+            # Stop before comments that describe the following top-level key.
+            if lines[position].strip() and not _COMMENT.match(lines[position]):
                 insert_at = position + 1
         lines[insert_at:insert_at] = server
     else:
@@ -217,9 +214,18 @@ def setup_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_help(parser: argparse.ArgumentParser):
+    def handler(_args: argparse.Namespace) -> int:
+        parser.print_help()
+        return 2
+
+    return handler
+
+
 def register_cli(subparser: argparse.ArgumentParser) -> None:
     """Build the ``setup`` subcommand under ``hermes orrery``."""
     commands = subparser.add_subparsers(dest="orrery_command")
+    subparser.set_defaults(func=_print_help(subparser))
     setup = commands.add_parser("setup", help="Wire Orrery's MCP server into config.yaml")
     setup.add_argument(
         "--config",
@@ -236,7 +242,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hermes orrery")
-    parser.add_argument("--version", action="version", version="orrery 0.1.2")
+    parser.add_argument("--version", action="version", version=f"orrery {__version__}")
     register_cli(parser)
     return parser
 

@@ -26,20 +26,23 @@ All six Bridge Integrations and the Pi/OpenCode In-Process Integrations require 
 1. Create an agent identity in your Orrery instance and issue a workspace-scoped API key.
 2. Provide a **Credential Source**. Every Integration resolves connection details from exactly one source: the process environment or a local Orrery config file. Values from the two are **never mixed**.
 
-### Environment-variable Credential Source
+### Local `config.json` Credential Source (Recommended)
 
-Set the server URL and key in the environment the Harness inherits:
+Create one config file and one restricted key file for all local CLI and GUI Harnesses. This is the recommended default because it avoids putting a raw secret in shell profiles, shell history, or per-tool environment settings, and it works for desktop apps that never inherit your shell profile.
 
 ```sh
-export ORRERY_URL="https://orrery.example.com"
-export ORRERY_API_KEY="orr_ak_..."
-# or point to a local secret file:
-# export ORRERY_API_KEY_FILE="$HOME/.config/orrery/agent.key"
+mkdir -p ~/.config/orrery
+umask 077
+printf '%s\n' 'orr_ak_...' > ~/.config/orrery/agent.key
+chmod 600 ~/.config/orrery/agent.key
+cat > ~/.config/orrery/config.json <<'JSON'
+{
+  "version": 1,
+  "url": "https://orrery.example.com",
+  "apiKeyFile": "agent.key"
+}
+JSON
 ```
-
-If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KEY_FILE`, or `ORRERY_AGENT_KEY_FILE` is non-empty, the Integration reads from the environment only and ignores `config.json`. A partial environment (for example, only `ORRERY_URL`) is an error, never a request to borrow the missing value from disk.
-
-### Local `config.json` Credential Source
 
 When no Orrery environment variable is set, the Integration resolves exactly one config path by precedence and uses only that path:
 
@@ -50,20 +53,31 @@ When no Orrery environment variable is set, the Integration resolves exactly one
 
 A configured higher-precedence path is authoritative: when `ORRERY_CONFIG_FILE` (or `XDG_CONFIG_HOME`) is set, a missing file there is an error and the Integration does not fall through to a lower-precedence location.
 
-```json
-{
-  "version": 1,
-  "url": "https://orrery.example.com",
-  "apiKeyFile": "agent.key"
-}
-```
-
 - `version` must be `1`, and `url` must be an `http:` or `https:` base URL with no embedded user info, query, or hash. Reverse-proxy subpaths are preserved.
 - `apiKeyFile` is required. A relative path resolves against the config file's directory; a leading `~/` expands to your home directory.
 - Raw inline keys inside `config.json` are rejected. Keep the secret in a separate restricted file (`0600` where the platform supports it).
 - There is **no implicit `localhost` default**. Unconfigured lifecycle hooks are silent exit-`0` no-ops; an unconfigured MCP transport returns an actionable error.
 
-The `config.json` source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports. Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
+This source matters most on desktop GUI Harnesses — Cursor, Devin Desktop, and the Antigravity App/IDE — which frequently launch without inheriting shell profile exports.
+
+### Environment-variable Credential Source (CI, overrides & Harness-native remote MCP)
+
+Use environment variables when the Credential Source must be supplied per process instead of from disk:
+
+- **CI and ephemeral containers**, where no user config file exists.
+- **Temporary overrides** to a dev/staging server or a separate agent identity without editing production `config.json`.
+- **Harness-native remote MCP configurations** that interpolate environment variables directly, such as Hermes's `mcp_servers.orrery` resolving `~/.hermes/.env` and Devin Cloud's Connect-sheet placeholders.
+
+```sh
+export ORRERY_URL="https://orrery.example.com"
+export ORRERY_API_KEY="orr_ak_..."
+# or point to a local secret file:
+# export ORRERY_API_KEY_FILE="$HOME/.config/orrery/agent.key"
+```
+
+If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KEY_FILE`, or `ORRERY_AGENT_KEY_FILE` is non-empty, the Integration reads from the environment only and ignores `config.json`. A partial environment (for example, only `ORRERY_URL`) is an error, never a request to borrow the missing value from disk. This strict non-mixing rule makes a temporary override safe: it can never accidentally combine a staging URL with the production key from `config.json`.
+
+Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
 
 ## Quick Install
 

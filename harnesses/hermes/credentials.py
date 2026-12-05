@@ -29,7 +29,6 @@ __all__ = [
     "NoRedirectHandler",
     "config_file_path",
     "expand_tilde",
-    "flag_enabled",
     "parse_base_url",
     "parse_config",
     "redact",
@@ -52,7 +51,6 @@ CREDENTIAL_ENV_VARS = (
 #: Config-file fields that would place a raw secret inside ``config.json``.
 _INLINE_KEY_FIELDS = ("apiKey", "agentKey", "key", "token", "secret", "password")
 
-_TRUTHY_OFF = frozenset(("0", "false", "off", "no"))
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x20\x7f]")
 
 
@@ -84,12 +82,6 @@ def trimmed(value: object) -> Optional[str]:
     return text or None
 
 
-def flag_enabled(value: object) -> bool:
-    """True when an opt-in diagnostic switch such as ``ORRERY_HOOK_DEBUG`` is on."""
-    raw = trimmed(value)
-    return raw is not None and raw.lower() not in _TRUTHY_OFF
-
-
 def default_platform() -> str:
     """Return ``"win32"`` or ``"posix"`` for the running interpreter."""
     return "win32" if os.name == "nt" or platform_module.system() == "Windows" else "posix"
@@ -119,7 +111,7 @@ def expand_tilde(value: object, env: Mapping[str, str], platform: str) -> Option
     prefix = re.compile(r"^~[\\/]" if platform == "win32" else r"^~/")
     if not prefix.match(raw):
         return raw
-    return str(_path_api(platform)(home) / raw[2:])
+    return str(_path_api(platform)(home) / raw[2:].lstrip("/\\"))
 
 
 def config_file_path(env: Mapping[str, str], platform: Optional[str] = None) -> Optional[str]:
@@ -175,7 +167,7 @@ def parse_base_url(value: object) -> Optional[str]:
 
 def with_path(base: object, suffix: str) -> str:
     """Append ``suffix`` to a base URL while preserving a reverse-proxy subpath."""
-    raw = base.href if isinstance(base, SplitResult) else str(base)
+    raw = base.geturl() if isinstance(base, SplitResult) else str(base)
     url = urlsplit(raw)
     pathname = url.path.rstrip("/") + suffix
     return urlunsplit((url.scheme, url.netloc, pathname, url.query, url.fragment))

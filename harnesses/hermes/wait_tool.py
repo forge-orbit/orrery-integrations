@@ -37,7 +37,6 @@ __all__ = [
     "McpClient",
     "OrreryMcpError",
     "WAIT_TOOL_SCHEMA",
-    "create_mcp_client",
     "handle_wait_tool",
     "parse_mcp_response",
     "tool_result",
@@ -130,7 +129,6 @@ class McpClient:
         self.timeout_s = timeout_s
         self._resolve = resolve_credentials_impl or resolve_credentials
         self._opener_factory = opener_factory or (lambda: build_opener(NoRedirectHandler()))
-        self._protocol_version: Optional[str] = None
         self._sequence = 0
 
     def _credentials(self):
@@ -140,15 +138,13 @@ class McpClient:
             # A simple injected resolver may accept no keyword arguments.
             return self._resolve()
 
-    def _forward(self, request: dict) -> Optional[dict]:
+    def _forward(self, request: dict) -> dict:
         credentials = self._credentials()
         headers = {
             "Authorization": f"Bearer {credentials.key}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        if self._protocol_version is not None:
-            headers["MCP-Protocol-Version"] = self._protocol_version
         body = json.dumps(request, separators=(",", ":")).encode("utf-8")
         http_request = Request(
             with_path(credentials.url, "/mcp"),
@@ -172,16 +168,7 @@ class McpClient:
         except (URLError, TimeoutError, OSError):
             raise OrreryMcpError("Orrery MCP request failed.") from None
 
-        if "id" not in request:
-            return None
-        message = parse_mcp_response(text, content_type, request["id"])
-        if request.get("method") == "initialize":
-            result = message.get("result")
-            if isinstance(result, dict):
-                version = trimmed(result.get("protocolVersion"))
-                if version is not None:
-                    self._protocol_version = version
-        return message
+        return parse_mcp_response(text, content_type, request["id"])
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         """Call one Orrery MCP tool and return its structured content."""
@@ -195,8 +182,6 @@ class McpClient:
                 "params": {"name": name, "arguments": arguments},
             }
         )
-        if response is None:
-            raise OrreryMcpError("Orrery returned no MCP response.")
         result = response.get("result")
         if response.get("error") or (isinstance(result, dict) and result.get("isError")):
             code = None
@@ -211,24 +196,6 @@ class McpClient:
         if structured is None:
             raise OrreryMcpError("Orrery returned no MCP tool content.")
         return structured
-
-
-def create_mcp_client(
-    *,
-    env: Optional[Mapping[str, str]] = None,
-    platform: Optional[str] = None,
-    timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
-    resolve_credentials_impl: Optional[Callable[..., object]] = None,
-    opener_factory: Optional[Callable[[], object]] = None,
-) -> McpClient:
-    """Create a client with the shared redirect-refusing transport."""
-    return McpClient(
-        env=env,
-        platform=platform,
-        timeout_s=timeout_s,
-        resolve_credentials_impl=resolve_credentials_impl,
-        opener_factory=opener_factory,
-    )
 
 
 def _lease_epoch(value: object) -> Optional[float]:
@@ -270,7 +237,7 @@ def wait_for_input(
 
     if call_tool is None:
         if client is None:
-            client = create_mcp_client()
+            client = McpClient()
         call_tool = client.call_tool
     if not callable(call_tool):
         raise OrreryMcpError("Provide a callTool function to wait for Orrery input.")
@@ -358,7 +325,7 @@ def handle_wait_tool(args: object, **kwargs: object) -> str:
             raise OrreryMcpError("Provide issueId, questionId, runId and sessionId.")
         client = kwargs.get("client")
         if client is None:
-            client = create_mcp_client(
+            client = McpClient(
                 env=kwargs.get("env") if isinstance(kwargs.get("env"), Mapping) else None,
                 platform=kwargs.get("platform") if isinstance(kwargs.get("platform"), str) else None,
             )

@@ -621,6 +621,7 @@ test("release packaging stages, archives, and runs every Integration outside the
         "hooks.py",
         "wait_tool.py",
         "setup_cli.py",
+        "version.py",
         "README.md",
       ]) {
         assert.ok(existsSync(join(bundleDir, asset)), `${id} is missing ${asset}`);

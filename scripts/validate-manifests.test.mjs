@@ -717,6 +717,7 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
     "hooks.py",
     "wait_tool.py",
     "setup_cli.py",
+    "version.py",
     "README.md",
     "tests/test_hermes.py",
   ]) {
@@ -726,7 +727,7 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
   const manifest = readText(`${source}/plugin.yaml`);
   assert.match(manifest, /^name: orrery$/m);
   assert.match(manifest, new RegExp(`^version: ${version.replaceAll(".", "\\.")}$`, "m"),
-    "the Hermes plugin version must match the repository version");
+    "the Hermes Integration version must match the repository version");
   assert.match(manifest, /^license: MIT$/m);
   assert.match(manifest, /^provides_tools:\n  - orrery_wait_for_input$/m);
   const hooksSection = manifest.slice(manifest.indexOf("provides_hooks:"));
@@ -743,7 +744,7 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
     "subagent_stop",
   ]);
   assert.ok(!manifest.includes("pre_tool_call"),
-    "Hermes fails pre_tool_call closed; the plugin must never register it");
+    "Hermes fails pre_tool_call closed; the Integration must never register it");
   assert.ok(!/^requires_env:/m.test(manifest),
     "a hard requires_env gate would block the config.json Credential Source");
 
@@ -752,11 +753,20 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
   assert.match(pyproject, new RegExp(`^version = "${version.replaceAll(".", "\\.")}"$`, "m"));
   assert.match(pyproject, /^requires-python = ">=3\.10"$/m);
   assert.match(pyproject, /^dependencies = \[\]$/m,
-    "the Python plugin must stay standard-library only");
+    "the Python Integration must stay standard-library only");
   assert.match(pyproject, /^\[project\.entry-points\."hermes_agent\.plugins"\]$/m);
   assert.match(pyproject, /^orrery = "orrery_hermes:register"$/m);
 
-  for (const file of ["__init__.py", "hooks.py", "wait_tool.py", "credentials.py", "setup_cli.py"]) {
+  const versionModule = readText(`${source}/version.py`);
+  assert.match(versionModule, new RegExp(`^__version__ = "${version.replaceAll(".", "\\.")}"$`, "m"));
+  for (const file of ["__init__.py", "setup_cli.py"]) {
+    assert.ok(!readText(`${source}/${file}`).includes(version),
+      `${source}/${file} must import version.py instead of duplicating the version`);
+  }
+
+  for (const file of [
+    "__init__.py", "hooks.py", "wait_tool.py", "credentials.py", "setup_cli.py", "version.py",
+  ]) {
     const text = readText(`${source}/${file}`);
     for (const match of text.matchAll(/^(?:from|import)\s+([A-Za-z_][\w.]*)/gm)) {
       const root = match[1].split(".")[0];

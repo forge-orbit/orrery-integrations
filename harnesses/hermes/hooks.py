@@ -24,7 +24,6 @@ from urllib.request import Request, build_opener
 from .credentials import (
     CredentialError,
     NoRedirectHandler,
-    redact,
     resolve_credentials,
     trimmed,
     with_path,
@@ -143,7 +142,7 @@ class HookReporter:
         harness_version: object = None,
         now: Optional[Callable[[], object]] = None,
     ) -> None:
-        self.env = dict(os.environ) if env is None else env
+        self._env = env
         self.platform = platform
         self._deliver = deliver
         self._timeout_s = http_timeout_s
@@ -213,6 +212,11 @@ class HookReporter:
     def emit_event(self, event: str, **fields: object) -> bool:
         return self.emit(self.event_report(event, **fields))
 
+    def _live_env(self) -> Mapping[str, str]:
+        # Resolve at delivery time so `register(ctx)` never freezes the process
+        # environment before a host loads `~/.hermes/.env`.
+        return os.environ if self._env is None else self._env
+
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT_S) -> bool:
         """Wait up to ``timeout`` seconds for the queue to drain."""
         deadline = time.monotonic() + max(0.0, timeout)
@@ -255,7 +259,7 @@ class HookReporter:
                         if self._deliver is not None
                         else _post_report(
                             item,
-                            env=self.env,
+                            env=self._live_env(),
                             platform=self.platform,
                             timeout_s=self._timeout_s,
                         )
@@ -282,7 +286,7 @@ class HookReporter:
 def _emit_event(reporter: HookReporter, event: str, **fields: object) -> None:
     """Build and enqueue one report without ever raising into Hermes."""
     try:
-        reporter.emit(reporter.event_report(event, **fields))
+        reporter.emit_event(event, **fields)
     except Exception:
         pass
 
@@ -294,6 +298,22 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
     only the documented IDs, role, and model are read. ``pre_llm_call`` always
     returns ``None``: Hermes treats any string/dict return as injected context.
     """
+
+    # `post_tool_call` omits `parent_session_id`; remember the mapping from
+    # `subagent_start` so a delegated child never looks like a root run.
+    child_parents: dict[str, str] = {}
+
+    def remember_child(kwargs: Mapping[str, object], parent_id: str) -> None:
+        for name in ("child_session_id", "child_subagent_id"):
+            child_id = trimmed(kwargs.get(name))
+            if child_id is not None:
+                child_parents[child_id] = parent_id
+
+    def forget_child(kwargs: Mapping[str, object]) -> None:
+        for name in ("child_session_id", "child_subagent_id"):
+            child_id = trimmed(kwargs.get(name))
+            if child_id is not None:
+                child_parents.pop(child_id, None)
 
     def on_session_open(**kwargs: object) -> None:
         _emit_event(
@@ -315,6 +335,8 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
         try:
             session_id = trimmed(kwargs.get("session_id"))
             parent_id = trimmed(kwargs.get("parent_session_id"))
+            if session_id is not None:
+                parent_id = parent_id or child_parents.get(session_id)
             if session_id is not None:
                 if parent_id is None:
                     # A root turn after `on_session_end` revives the run cleanly.
@@ -338,10 +360,15 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
         return None
 
     def post_tool_call(**kwargs: object) -> None:
+        session_id = trimmed(kwargs.get("session_id"))
+        parent_id = child_parents.get(session_id) if session_id is not None else None
+        # `conversation_id` is the root run ID: it stays stable when rotating
+        # compression replaces `session_id`, and delegated subagents share it.
+        correlated_id = parent_id or trimmed(kwargs.get("conversation_id")) or session_id
         _emit_event(
             reporter,
             "run_heartbeat",
-            native_session_id=kwargs.get("session_id"),
+            native_session_id=correlated_id,
             model=kwargs.get("model"),
         )
 
@@ -379,6 +406,7 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
         )
         if parent_id is None or child_id is None:
             return
+        remember_child(kwargs, parent_id)
         _emit_event(
             reporter,
             "child_started",
@@ -389,7 +417,9 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
 
     def subagent_stop(**kwargs: object) -> None:
         parent_id = trimmed(kwargs.get("parent_session_id"))
-        child_id = trimmed(kwargs.get("child_session_id"))
+        child_id = trimmed(kwargs.get("child_session_id")) or trimmed(
+            kwargs.get("child_subagent_id")
+        )
         if parent_id is None:
             return
         if child_id is None:
@@ -404,6 +434,7 @@ def build_hook_callbacks(reporter: HookReporter) -> dict[str, Callable[..., None
             agent_id=child_id,
             agent_type=kwargs.get("child_role"),
         )
+        forget_child(kwargs)
 
     return {
         "on_session_open": on_session_open,
@@ -422,7 +453,3 @@ def register_hooks(ctx: object, reporter: HookReporter) -> None:
     """Register every observer hook on a Hermes ``PluginContext``."""
     for name, callback in build_hook_callbacks(reporter).items():
         ctx.register_hook(name, callback)
-
-
-# Re-exported so callers can redact a diagnostic without importing credentials.
-__all__ += ["redact"]

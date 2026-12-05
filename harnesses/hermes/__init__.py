@@ -29,16 +29,16 @@ from .hooks import (
     register_hooks,
 )
 from .setup_cli import SetupError, apply_setup, register_cli, setup_command, update_config_text
+from .version import __version__
 from .wait_tool import (
     WAIT_TOOL_SCHEMA,
     McpClient,
     OrreryMcpError,
-    create_mcp_client,
     handle_wait_tool,
     wait_for_input,
 )
 
-__version__ = "0.1.2"
+SETUP_COMMAND = "orrery"
 
 __all__ = [
     "HARNESS",
@@ -98,7 +98,6 @@ __all__ += [
     "OrreryMcpError",
     "SetupError",
     "apply_setup",
-    "create_mcp_client",
     "handle_wait_tool",
     "redact",
     "resolve_credentials",

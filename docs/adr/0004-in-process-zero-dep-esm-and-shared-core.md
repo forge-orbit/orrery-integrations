@@ -29,3 +29,15 @@ This ADR refines ADR 0003: Wave 2 Pi and OpenCode ship zero-dependency ESM `.mjs
 - Pi and OpenCode inherit the ADR 0001 non-mixing Credential Source and the ADR 0003 monorepo split without a second implementation.
 - The release packager, manifest validation, and the inbox-claim checker all enforce both tiers, so adding an In-Process Integration requires no new packaging or verification branch.
 - Changes to `waitForInput`, claim inspection, renewal arguments, or the `/mcp` transport now require a `pnpm sync:shared` run, `pnpm test`, and both scratch-break proofs in the inbox-claim skill.
+
+## Wave 3 extension: Python In-Process Integrations
+
+Wave 3 adds the Hermes Agent Integration (`harnesses/hermes/`), which loads in-process through Hermes's native Python plugin system. It follows the same tier contract without adopting the JavaScript runtime:
+
+- **Package shape.** A Python In-Process Integration is a `harnesses/<id>/` directory with `plugin.yaml`, `__init__.py` exposing `register(ctx)`, and its own standard-library Python modules (no third-party packages). Hermes declares `requires-python = ">=3.10"` and an optional `hermes_agent.plugins` entry point in `pyproject.toml`.
+- **Discovery and sync.** `scripts/sync-shared.mjs` recognizes JS In-Process Integrations by `package.json` + `src/` and Python In-Process Integrations by `plugin.yaml` + `__init__.py`. Only JS packages receive `src/shared/`; Python packages keep their own stdlib `credentials.py`, `hooks.py`, and `wait_tool.py`, so `sync:shared` must never write into them.
+- **Packaging.** `scripts/package-release.mjs` classifies both languages as `in-process`, stages standalone bundles, excludes Python `tests/`, `__pycache__/`, `*.pyc`, and `test_*.py`, and rejects bundle-escaping Python imports and quoted paths like it does for JS.
+- **Formal verification.** `node .agents/skills/verify-inbox-claim/scripts/check.mjs` auto-discovers `harnesses/*/wait_tool.py` and drives `wait_for_input` through `scripts/python-adapter.py` against the same 432-trace loopback server. A renewal that omits the original work-session ID fails the Python adapter exactly as it fails every JS adapter.
+- **CI.** Hermes tests run in an isolated Python job (`python3 -m unittest`) alongside the zero-dependency Node 22 job, matching the isolated In-Process CI split in ADR 0003. Zero-dependency here means the Python standard library only, with no pip install step.
+
+Python In-Process Integrations do not receive `in-process-adapter.mjs` behavior by accident: their adapter must import the plugin directory as a package, use the same loopback trace fixture, and keep the same lease-fence semantics.
