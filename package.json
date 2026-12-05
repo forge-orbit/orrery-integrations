@@ -1,5 +1,5 @@
 {
-  "name": "@forge-orbit/orrery-integrations",
+  "name": "@forge-orbit/orrery-integrations-monorepo",
   "version": "0.1.2",
   "private": true,
   "type": "module",
@@ -13,9 +13,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test 'harnesses/*/scripts/*.test.mjs' 'harnesses/*/src/**/*.test.mjs' 'scripts/*.test.mjs' 'shared/*.test.mjs'",
+    "test": "node --test 'harnesses/*/scripts/*.test.mjs' 'harnesses/*/src/**/*.test.mjs' 'packages/*/src/**/*.test.mjs' 'scripts/*.test.mjs' 'shared/*.test.mjs'",
     "sync:shared": "node scripts/sync-shared.mjs",
     "package:release": "node scripts/package-release.mjs",
+    "package:installer": "node scripts/package-release.mjs --out packages/installer/bundles --bundles-only",
     "smoke:installed": "node scripts/smoke-installed.mjs"
   }
 }

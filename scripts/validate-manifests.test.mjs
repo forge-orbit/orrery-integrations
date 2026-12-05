@@ -2,15 +2,17 @@
 // byte-for-byte parity between the canonical shared runtime and every bundled
 // copy inside a Bridge Integration.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   IN_PROCESS_SHARED_MODULES,
+  INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
   bridgeIntegrations,
   inProcessIntegrations,
+  installerPackageExists,
   jsInProcessIntegrations,
   pythonInProcessIntegrations,
 } from "./sync-shared.mjs";
@@ -991,6 +993,81 @@ test("the shared runtime stays zero-dependency and free of duplicated plumbing",
   assert.deepEqual(Object.keys(readJson("package.json")).includes("devDependencies"), false);
 });
 
+test("the installer CLI is publishable, isolates @clack/prompts, and reuses the shared core", async () => {
+  const rootManifest = readJson("package.json");
+  const manifest = readJson("packages/installer/package.json");
+
+  assert.equal(rootManifest.name, "@forge-orbit/orrery-integrations-monorepo");
+  assert.equal(rootManifest.private, true);
+  assert.equal(manifest.name, "@forge-orbit/orrery-integrations");
+  assert.equal(manifest.version, rootManifest.version, "the installer version must match the repository");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.description, "string");
+  assert.equal(manifest.repository.url, "https://github.com/forge-orbit/orrery-integrations.git");
+  assert.equal(manifest.repository.directory, "packages/installer");
+  assert.deepEqual(manifest.publishConfig, { access: "public" });
+  assert.deepEqual(manifest.engines, { node: ">=22" });
+  assert.deepEqual(manifest.bin, {
+    "orrery-integrations": "./bin/orrery-integrations.mjs",
+    "orrery-install": "./bin/orrery-integrations.mjs",
+  });
+  assert.deepEqual(manifest.dependencies, { "@clack/prompts": "^1.9.0" });
+  assert.ok(manifest.files.includes("bin"));
+  assert.ok(manifest.files.includes("src"));
+  assert.ok(manifest.files.includes("bundles"));
+  assert.ok(manifest.files.includes("!src/**/*.test.mjs"));
+  assert.equal(manifest.files.includes("src/**/*.test.mjs"), false);
+  assert.equal(manifest.scripts?.prepack, "npm run stage:bundles");
+  assert.equal(manifest.scripts?.["stage:bundles"],
+    "node ../../scripts/package-release.mjs --out ./bundles --bundles-only");
+
+  const binPath = "packages/installer/bin/orrery-integrations.mjs";
+  assert.ok(existsSync(resolve(ROOT, binPath)), `${binPath} must exist`);
+  assert.ok((statSync(resolve(ROOT, binPath)).mode & 0o111) !== 0, `${binPath} must be executable`);
+  assert.match(readText(binPath), /^#!\/usr\/bin\/env node/);
+
+  // The zero-install rule: only the installer package may declare a runtime
+  // dependency, and the root plus every Harness package stays dependency-free.
+  assert.equal(Object.hasOwn(rootManifest, "dependencies"), false);
+  assert.equal(Object.hasOwn(rootManifest, "devDependencies"), false);
+  for (const id of [...ALL_BRIDGE_INTEGRATIONS, ...ALL_IN_PROCESS_INTEGRATIONS]) {
+    if (!existsSync(resolve(ROOT, "harnesses", id, "package.json"))) continue;
+    const packageManifest = readJson(`harnesses/${id}/package.json`);
+    assert.equal(Object.hasOwn(packageManifest, "dependencies"), false,
+      `harnesses/${id} must stay zero-dependency`);
+    assert.equal(Object.hasOwn(packageManifest, "devDependencies"), false,
+      `harnesses/${id} must not require an install or build step`);
+  }
+
+  assert.equal(await installerPackageExists(), true);
+  for (const name of INSTALLER_SHARED_MODULES) {
+    assert.deepEqual(
+      readFileSync(resolve(ROOT, "packages", "installer", "src", "shared", name)),
+      readFileSync(resolve(ROOT, "shared", name)),
+      `packages/installer/src/shared/${name} drifted; run \`node scripts/sync-shared.mjs\``,
+    );
+  }
+
+  for (const name of readdirSync(resolve(ROOT, "packages", "installer", "src"))) {
+    if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;
+    const text = readText(`packages/installer/src/${name}`);
+    assert.ok(!/from\s+["']@clack\/prompts["']/.test(text),
+      `${name} must load @clack/prompts lazily, never statically`);
+    for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)) {
+      const specifier = match[1];
+      assert.ok(
+        specifier.startsWith("node:")
+          || specifier.startsWith("./")
+          || specifier === "@clack/prompts",
+        `${name} imports an unexpected module: ${specifier}`,
+      );
+    }
+  }
+  assert.match(readText("packages/installer/src/tui.mjs"), /await import\("@clack\/prompts"\)/,
+    "the TUI must lazy-load @clack/prompts for a real TTY");
+});
+
 test("the installed-package verification names every shipped Integration", () => {
   const coverage = readText(".agents/skills/verify-orrery-integrations/features/README.md");
   const smoke = readText("scripts/smoke-installed.mjs");
@@ -1004,6 +1081,8 @@ test("the test script covers every test file in the repository", () => {
   const { scripts } = readJson("package.json");
   assert.ok(scripts.test.includes("'harnesses/*/scripts/*.test.mjs'"));
   assert.ok(scripts.test.includes("'harnesses/*/src/**/*.test.mjs'"));
+  assert.ok(scripts.test.includes("'packages/*/src/**/*.test.mjs'"),
+    "the installer package tests must run under the zero-install root suite");
   assert.ok(!scripts.test.includes("harnesses/*/src/*.test.mjs'"),
     "the recursive src glob already covers top-level src tests");
   assert.ok(scripts.test.includes("'scripts/*.test.mjs'"));

@@ -19,6 +19,7 @@ import { gunzipSync } from "node:zlib";
 import { packageRelease } from "./package-release.mjs";
 import {
   IN_PROCESS_SHARED_MODULES,
+  INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
   inProcessIntegrations,
   jsInProcessIntegrations,
@@ -328,6 +329,24 @@ async function writeFixtureRepo(t, {
     const destination = join(fixtureRoot, relativePath);
     await mkdir(dirname(destination), { recursive: true });
     await writeFile(destination, contents);
+  }
+  return root;
+}
+
+/** A disposable repo with a publishable installer package and its shared core. */
+async function writeInstallerFixtureRepo(t, { drift = false } = {}) {
+  const root = await writeFixtureRepo(t);
+  const installerRoot = join(root, "packages", "installer");
+  await mkdir(join(installerRoot, "src", "shared"), { recursive: true });
+  await writeFile(join(installerRoot, "package.json"), `${JSON.stringify({
+    name: "@forge-orbit/orrery-integrations",
+    version: "9.9.9",
+  }, null, 2)}\n`);
+  for (const name of INSTALLER_SHARED_MODULES) {
+    const contents = drift && name === "hook-runtime.mjs"
+      ? "// drifted installer copy\n"
+      : `// canonical ${name}\n`;
+    await writeFile(join(installerRoot, "src", "shared", name), contents);
   }
   return root;
 }
@@ -959,4 +978,35 @@ test("the packager rejects .d.ts and nested imports that climb above the bundle 
     packageRelease({ root: rootFile, outDir: rootOut }),
     /outside its bundle/i,
   );
+});
+
+test("the packager refuses a drifted installer shared core before staging", async (t) => {
+  const root = await writeInstallerFixtureRepo(t, { drift: true });
+  const outDir = await absentOutput(t, "orrery-release-installer-drift-out-");
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /installer.*drifted|shared runtime/i,
+  );
+  assert.equal(existsSync(outDir), false,
+    "the packager must not create an output directory on installer drift");
+});
+
+test("bundles-only staging skips archives and checksums for the installer prepack", async (t) => {
+  const outDir = await absentOutput(t, "orrery-release-bundles-only-");
+  const release = await packageRelease({ outDir, bundlesOnly: true });
+
+  assert.equal(release.bundlesOnly, true);
+  assert.equal(release.bundleRoot, outDir);
+  assert.equal(release.installer, true, "the installer shared core must be parity-checked");
+  assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
+  assert.equal(release.archives.length, 0);
+  assert.equal(release.checksumFile, null);
+  assert.equal(existsSync(join(outDir, "bundles")), false, "bundles-only must not nest another bundles/ directory");
+  assert.equal(existsSync(join(outDir, "archives")), false);
+  assert.equal(existsSync(join(outDir, "SHA256SUMS")), false);
+  for (const id of ALL_INTEGRATIONS) {
+    const bundleDir = join(outDir, id);
+    assert.ok(existsSync(bundleDir), `${id} bundle directory is missing`);
+    assert.ok((await walkFiles(bundleDir)).length > 0, `${id} bundle is empty`);
+  }
 });

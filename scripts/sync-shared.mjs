@@ -29,9 +29,28 @@ export const IN_PROCESS_SHARED_MODULES = Object.freeze([
   "hook-runtime.mjs",
 ]);
 
+/**
+ * Modules copied into the installer CLI package. The installer reuses the
+ * canonical credential resolver, `/mcp` caller, and redaction helper instead of
+ * maintaining a second copy of any of them.
+ */
+export const INSTALLER_SHARED_MODULES = IN_PROCESS_SHARED_MODULES;
+
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SHARED_DIR = join(ROOT, "shared");
 const HARNESSES_DIR = join(ROOT, "harnesses");
+
+/** True when `packages/installer/package.json` names the publishable CLI. */
+export async function installerPackageExists(rootDir = ROOT) {
+  try {
+    const manifest = JSON.parse(
+      await readFile(join(rootDir, "packages", "installer", "package.json"), "utf8"),
+    );
+    return manifest?.name === "@forge-orbit/orrery-integrations";
+  } catch {
+    return false;
+  }
+}
 
 /** True when `harnesses/<id>` ships a `scripts/report-hook.mjs` bridge entrypoint. */
 export async function isBridgeIntegration(harnessesDir, id) {
@@ -158,6 +177,15 @@ export async function syncShared({
       written,
     });
   }
+  if (await installerPackageExists(rootDir)) {
+    await copyModules({
+      rootDir,
+      sharedDir,
+      target: join(rootDir, "packages", "installer", "src", "shared"),
+      modules: INSTALLER_SHARED_MODULES,
+      written,
+    });
+  }
   return written;
 }
 
@@ -165,11 +193,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const bridges = await bridgeIntegrations();
   const jsInProcess = await jsInProcessIntegrations();
   const pythonInProcess = await pythonInProcessIntegrations();
+  const installer = await installerPackageExists();
   const written = await syncShared();
   for (const path of written) console.log(`synced ${path}`);
   console.log(
     `${written.length} files synced across ${bridges.length} Bridge Integrations`
-      + ` and ${jsInProcess.length} JS In-Process Integrations.`,
+      + ` and ${jsInProcess.length} JS In-Process Integrations`
+      + `${installer ? " plus the installer CLI" : ""}.`,
   );
   if (pythonInProcess.length > 0) {
     console.log(

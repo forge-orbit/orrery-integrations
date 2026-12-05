@@ -2,9 +2,10 @@
 //
 // Stages a clean, standalone `<out>/bundles/<id>/` directory per Integration,
 // then writes deterministic POSIX USTAR `.tar.gz` archives and a SHA256SUMS
-// manifest. Node 22+ built-ins only: `node:zlib` for gzip and `node:crypto` for
-// checksums, so it runs the same on Linux, macOS, and Windows without invoking
-// an external `tar` or `zip` binary.
+// manifest. `--bundles-only` skips the archives and stages directly into
+// `<out>/<id>/` for the installer package's `prepack`. Node 22+ built-ins only:
+// `node:zlib` for gzip and `node:crypto` for checksums, so it runs the same on
+// Linux, macOS, and Windows without invoking an external `tar` or `zip` binary.
 //
 // Before staging it refuses to run while any Bridge Integration's bundled copy
 // of `shared/{credentials,inbox-wait,mcp-stdio,hook-runtime}.mjs` or any JS
@@ -20,9 +21,11 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
   IN_PROCESS_SHARED_MODULES,
+  INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
   bridgeIntegrations,
   inProcessIntegrations,
+  installerPackageExists,
   isBridgeIntegration,
   isInProcessIntegration,
   jsInProcessIntegrations,
@@ -90,21 +93,29 @@ async function readCanonical(root, name) {
   return readFile(join(root, "shared", name));
 }
 
-async function assertModulesMatch({ root, id, directory, modules, canonical }) {
+async function assertModulesMatch({
+  root,
+  id,
+  directory,
+  modules,
+  canonical,
+  baseDirectory = join(root, "harnesses", id),
+  displayBase = `harnesses/${id}`,
+}) {
   for (const name of modules) {
-    const bundledPath = join(root, "harnesses", id, directory, name);
+    const bundledPath = join(baseDirectory, directory, name);
     let bundled;
     try {
       bundled = await readFile(bundledPath);
     } catch {
       throw new Error(
-        `Bundled shared runtime is missing: harnesses/${id}/${directory}/${name}. `
+        `Bundled shared runtime is missing: ${displayBase}/${directory}/${name}. `
           + "Run `node scripts/sync-shared.mjs` before packaging.",
       );
     }
     if (!bundled.equals(canonical.get(name))) {
       throw new Error(
-        `Bundled shared runtime drifted: harnesses/${id}/${directory}/${name} `
+        `Bundled shared runtime drifted: ${displayBase}/${directory}/${name} `
           + `does not match shared/${name}. Run \`node scripts/sync-shared.mjs\` before packaging.`,
       );
     }
@@ -118,7 +129,11 @@ async function assertModulesMatch({ root, id, directory, modules, canonical }) {
  */
 export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
   const canonical = new Map();
-  for (const name of [...SHARED_MODULES, ...IN_PROCESS_SHARED_MODULES]) {
+  for (const name of [
+    ...SHARED_MODULES,
+    ...IN_PROCESS_SHARED_MODULES,
+    ...INSTALLER_SHARED_MODULES,
+  ]) {
     if (!canonical.has(name)) canonical.set(name, await readCanonical(root, name));
   }
 
@@ -126,7 +141,8 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
   const jsInProcess = await jsInProcessIntegrations(join(root, "harnesses"));
   const pythonInProcess = await pythonInProcessIntegrations(join(root, "harnesses"));
   const inProcess = [...new Set([...jsInProcess, ...pythonInProcess])].toSorted();
-  if (bridges.length === 0 && inProcess.length === 0) {
+  const installer = await installerPackageExists(root);
+  if (bridges.length === 0 && inProcess.length === 0 && !installer) {
     throw new Error("No Bridge or In-Process Integrations found under harnesses/.");
   }
   for (const id of bridges) {
@@ -143,13 +159,26 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
       canonical,
     });
   }
+  if (installer) {
+    await assertModulesMatch({
+      root,
+      id: "installer",
+      directory: join("src", "shared"),
+      modules: INSTALLER_SHARED_MODULES,
+      canonical,
+      baseDirectory: join(root, "packages", "installer"),
+      displayBase: "packages/installer",
+    });
+  }
   return {
     bridges,
     inProcess,
     jsInProcess,
     pythonInProcess,
+    installer,
     modules: [...SHARED_MODULES],
     inProcessModules: [...IN_PROCESS_SHARED_MODULES],
+    installerModules: [...INSTALLER_SHARED_MODULES],
   };
 }
 
@@ -226,10 +255,10 @@ function assertBundleContainment(text, relativePath, displayPath = relativePath)
   }
 }
 
-/** Copy one Integration into `<out>/bundles/<id>/`, preserving mode bits. */
-async function stageBundle({ root, outDir, id }) {
+/** Copy one Integration into `<bundleRoot>/<id>/`, preserving mode bits. */
+async function stageBundle({ root, bundleRoot, id }) {
   const sourceDir = join(root, "harnesses", id);
-  const bundleDir = join(outDir, "bundles", id);
+  const bundleDir = join(bundleRoot, id);
   let count = 0;
   for (const file of await listBundleFiles(sourceDir)) {
     const destination = join(bundleDir, file.relativePath);
@@ -329,23 +358,32 @@ async function readVersion(root) {
 }
 
 /**
- * Stage every Integration and write release archives plus checksums.
+ * Stage every Integration. By default also write release archives plus checksums;
+ * `bundlesOnly` stops after staging the standalone directories for the
+ * installer package's `prepack` step.
  *
- * @param {{ outDir?: string, root?: string }} [options]
+ * @param {{ outDir?: string, root?: string, bundlesOnly?: boolean }} [options]
  * @returns {Promise<{
  *   outDir: string,
  *   root: string,
  *   version: string,
+ *   bundlesOnly: boolean,
+ *   bundleRoot: string,
  *   integrations: string[],
  *   kinds: Record<string, "bridge" | "cloud" | "in-process">,
  *   bridges: string[],
  *   inProcess: string[],
+ *   installer: boolean,
  *   bundles: Array<{ id: string, directory: string, files: number }>,
  *   archives: Array<{ id: string, path: string, sha256: string, bytes: number }>,
- *   checksumFile: string,
+ *   checksumFile: string | null,
  * }>}
  */
-export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } = {}) {
+export async function packageRelease({
+  outDir = DEFAULT_OUT_DIR,
+  root = ROOT,
+  bundlesOnly = false,
+} = {}) {
   const rootDir = resolve(root);
   const targetDir = resolve(outDir);
   if (targetDir === rootDir || rootDir.startsWith(`${targetDir}${sep}`)) {
@@ -354,7 +392,7 @@ export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } =
 
   const version = await readVersion(rootDir);
   // Fail fast before creating or clearing the output directory.
-  const { bridges, inProcess } = await assertSharedRuntimeParity({ root: rootDir });
+  const { bridges, inProcess, installer } = await assertSharedRuntimeParity({ root: rootDir });
   const integrations = await discoverIntegrations({ root: rootDir });
   const kinds = {};
   for (const id of integrations) {
@@ -362,36 +400,44 @@ export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } =
   }
 
   await rm(targetDir, { recursive: true, force: true });
-  await mkdir(join(targetDir, "bundles"), { recursive: true });
-  await mkdir(join(targetDir, "archives"), { recursive: true });
+  const bundleRoot = bundlesOnly ? targetDir : join(targetDir, "bundles");
+  await mkdir(bundleRoot, { recursive: true });
+  if (!bundlesOnly) await mkdir(join(targetDir, "archives"), { recursive: true });
 
   const bundles = [];
   const archives = [];
   const checksumLines = [];
   for (const id of integrations) {
-    bundles.push(await stageBundle({ root: rootDir, outDir: targetDir, id }));
+    bundles.push(await stageBundle({ root: rootDir, bundleRoot, id }));
+    if (bundlesOnly) continue;
 
     const archiveName = `orrery-${id}-v${version}.tar.gz`;
     const archiveRelativePath = `archives/${archiveName}`;
     const archivePath = join(targetDir, archiveRelativePath);
-    const archive = await createTarGz(join(targetDir, "bundles", id));
+    const archive = await createTarGz(join(bundleRoot, id));
     await writeFile(archivePath, archive);
     const sha256 = createHash("sha256").update(archive).digest("hex");
     archives.push({ id, path: archivePath, sha256, bytes: archive.length });
     checksumLines.push(`${sha256}  ${archiveRelativePath}`);
   }
 
-  const checksumFile = join(targetDir, "SHA256SUMS");
-  await writeFile(checksumFile, `${checksumLines.join("\n")}\n`);
+  let checksumFile = null;
+  if (!bundlesOnly) {
+    checksumFile = join(targetDir, "SHA256SUMS");
+    await writeFile(checksumFile, `${checksumLines.join("\n")}\n`);
+  }
 
   return {
     outDir: targetDir,
     root: rootDir,
     version,
+    bundlesOnly,
+    bundleRoot,
     integrations,
     kinds,
     bridges,
     inProcess,
+    installer,
     bundles,
     archives,
     checksumFile,
@@ -399,12 +445,14 @@ export async function packageRelease({ outDir = DEFAULT_OUT_DIR, root = ROOT } =
 }
 
 function usage() {
-  return "Usage: node scripts/package-release.mjs [--out <dir>]\n"
+  return "Usage: node scripts/package-release.mjs [--out <dir>] [--bundles-only]\n"
+    + "  --bundles-only  Stage directly into <out>/<id>/; skip archives and SHA256SUMS.\n"
     + `Default output: ${DEFAULT_OUT_DIR}`;
 }
 
 async function main(argv) {
   let outDir = DEFAULT_OUT_DIR;
+  let bundlesOnly = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--out") {
@@ -414,6 +462,8 @@ async function main(argv) {
       index += 1;
     } else if (argument.startsWith("--out=")) {
       outDir = resolve(argument.slice("--out=".length));
+    } else if (argument === "--bundles-only") {
+      bundlesOnly = true;
     } else if (argument === "--help" || argument === "-h") {
       console.log(usage());
       return;
@@ -422,16 +472,16 @@ async function main(argv) {
     }
   }
 
-  const release = await packageRelease({ outDir });
+  const release = await packageRelease({ outDir, bundlesOnly });
   console.log(
     `Packaged ${release.integrations.length} Integrations v${release.version} `
       + `(${release.bridges.length} Bridge Integrations, ${release.inProcess.length} In-Process Integrations) `
-      + `into ${release.outDir}`,
+      + `into ${release.outDir}${release.bundlesOnly ? " (bundles only)" : ""}`,
   );
   for (const archive of release.archives) {
     console.log(`  ${relative(release.outDir, archive.path).split(sep).join("/")}  ${archive.sha256}`);
   }
-  console.log(`Checksums: ${release.checksumFile}`);
+  if (release.checksumFile !== null) console.log(`Checksums: ${release.checksumFile}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
