@@ -1,0 +1,36 @@
+{
+  "name": "@forge-orbit/orrery-integrations",
+  "version": "0.1.2",
+  "type": "module",
+  "license": "MIT",
+  "description": "Interactive installer for Orrery AI harness integrations: detect Harnesses, install their plugins, configure credentials, and verify /mcp.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forge-orbit/orrery-integrations.git",
+    "directory": "packages/installer"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "orrery-integrations": "./bin/orrery-integrations.mjs",
+    "orrery-install": "./bin/orrery-integrations.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "!src/**/*.test.mjs",
+    "bundles",
+    "README.md"
+  ],
+  "dependencies": {
+    "@clack/prompts": "^1.9.0"
+  },
+  "scripts": {
+    "stage:bundles": "node ../../scripts/package-release.mjs --out ./bundles --bundles-only",
+    "prepack": "npm run stage:bundles"
+  }
+}

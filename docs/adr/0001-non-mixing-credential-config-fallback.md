@@ -13,4 +13,4 @@ Every Integration resolves Orrery connection settings from exactly one **Credent
 ## Consequences
 
 - Missing or incomplete credentials make lifecycle hooks a silent, non-blocking no-op (no implicit `http://localhost:8080` default) and fail MCP calls with an actionable error.
-- Both Bridge Integrations, In-Process Integrations, and the future TUI installer (`#3`) share one cross-platform credential contract.
+- Both Bridge Integrations, In-Process Integrations, and the TUI installer (`#3`) share one cross-platform credential contract.
