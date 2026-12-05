@@ -33,7 +33,7 @@ const BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
-const ALL_INTEGRATIONS = [...BRIDGE_INTEGRATIONS, "devin-cloud"].toSorted();
+const ALL_INTEGRATIONS = [...BRIDGE_INTEGRATIONS, "devin-cloud", "pi"].toSorted();
 const MANIFEST_FILES = {
   antigravity: "plugin.json",
   "claude-code": ".claude-plugin/plugin.json",
@@ -398,9 +398,11 @@ test("release packaging stages, archives, and runs every Integration outside the
   const release = await packageRelease({ outDir });
   const repoVersion = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8")).version;
 
-  await t.test("stages all seven Integrations and writes matching checksums", async () => {
+  await t.test("stages all eight Integrations and writes matching checksums", async () => {
     assert.deepEqual(release.integrations, ALL_INTEGRATIONS);
     assert.deepEqual(release.bridges, BRIDGE_INTEGRATIONS);
+    assert.deepEqual(release.inProcess, ["pi"]);
+    assert.equal(release.kinds.pi, "in-process");
     assert.equal(release.version, repoVersion);
 
     const sums = parseChecksums(await readFile(join(outDir, "SHA256SUMS"), "utf8"));
@@ -551,6 +553,34 @@ test("release packaging stages, archives, and runs every Integration outside the
     }
     assert.ok(!existsSync(join(bundleDir, "scripts")), "devin-cloud must not ship local scripts");
     assert.ok(!existsSync(join(bundleDir, "hooks.json")), "devin-cloud must not ship lifecycle hooks");
+  });
+
+  await t.test("stages the Pi package with declarations and shared core but no tests", async () => {
+    const bundleDir = join(outDir, "bundles", "pi");
+    for (const asset of [
+      "package.json",
+      "README.md",
+      "src/index.mjs",
+      "src/index.d.ts",
+      ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+    ]) {
+      assert.ok(existsSync(join(bundleDir, asset)), `pi is missing ${asset}`);
+    }
+    assert.ok(!existsSync(join(bundleDir, "src", "index.test.mjs")),
+      "the Pi unit tests must never be staged");
+    const manifest = JSON.parse(
+      await readFile(join(bundleDir, "package.json"), "utf8"),
+    );
+    assert.equal(manifest.name, "@forge-orbit/pi-orrery");
+    assert.deepEqual(manifest.pi, { extensions: ["./src/index.mjs"] });
+    assert.equal(manifest.dependencies, undefined);
+    for (const name of IN_PROCESS_SHARED_MODULES) {
+      assert.deepEqual(
+        await readFile(join(bundleDir, "src", "shared", name)),
+        await readFile(join(REPO_ROOT, "shared", name)),
+        `the staged Pi shared core drifted at ${name}`,
+      );
+    }
   });
 
   for (const id of BRIDGE_INTEGRATIONS) {

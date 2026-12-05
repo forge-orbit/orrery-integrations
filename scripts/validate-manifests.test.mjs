@@ -35,6 +35,7 @@ const ALL_BRIDGE_INTEGRATIONS = [
   "devin",
   "gemini-cli",
 ];
+const ALL_IN_PROCESS_INTEGRATIONS = ["pi"];
 
 /**
  * Collect every command declared in a Bridge Integration's real hooks config,
@@ -687,6 +688,77 @@ test("every In-Process Integration bundles a byte-for-byte copy of the in-proces
       );
     }
   }
+});
+
+test("the Pi In-Process Integration ships a valid zero-dependency Pi package", async () => {
+  assert.deepEqual(await inProcessIntegrations(), ALL_IN_PROCESS_INTEGRATIONS);
+
+  const source = "harnesses/pi";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/package.json`);
+
+  assert.equal(manifest.name, "@forge-orbit/pi-orrery");
+  assert.equal(manifest.version, version, "the Pi package version must match the repository version");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim() !== "", "the Pi package needs a description");
+  assert.equal(manifest.repository?.url, "https://github.com/forge-orbit/orrery-integrations.git");
+  assert.ok(manifest.keywords?.includes("pi-package"), "pi.dev/packages discovery needs the pi-package keyword");
+  assert.deepEqual(manifest.pi, { extensions: ["./src/index.mjs"] });
+  assert.deepEqual(manifest.exports, {
+    ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
+  });
+  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.peerDependencies, {
+    "@earendil-works/pi-coding-agent": "*",
+    typebox: "*",
+  });
+  assert.equal(Object.hasOwn(manifest, "dependencies"), false,
+    "the host supplies every runtime dependency");
+  assert.equal(Object.hasOwn(manifest, "devDependencies"), false,
+    "the package must run with no install or build step");
+
+  for (const file of [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "README.md",
+    ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
+  ]) {
+    assert.ok(existsSync(resolve(ROOT, source, file)), `harnesses/pi/${file} is missing`);
+  }
+
+  // A standalone package may import its own nested files and bare host
+  // packages, but never climb out of the bundle.
+  for (const file of ["src/index.mjs", "src/index.d.ts"]) {
+    const text = readText(`${source}/${file}`);
+    for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)) {
+      assert.ok(
+        !match[1].startsWith("../") && !match[1].startsWith("..\\"),
+        `${source}/${file} must not reach outside the package: ${match[1]}`,
+      );
+    }
+  }
+
+  const declarations = readText(`${source}/src/index.d.ts`);
+  for (const name of ["createOrreryExtension", "formatModel", "buildPiReport", "HARNESS"]) {
+    assert.ok(declarations.includes(name), `index.d.ts must declare ${name}`);
+  }
+  assert.match(declarations, /export default function orreryExtension/);
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /pi install npm:@forge-orbit\/pi-orrery/);
+  assert.match(readme, /pi install \.\/harnesses\/pi/);
+  assert.match(readme, /global install \(without `-l`\)/,
+    "the README must recommend a global install because project installs need Project Trust");
+  assert.match(readme, /Project Trust/);
+  assert.match(readme, /ORRERY_URL/);
+  assert.match(readme, /ORRERY_API_KEY/);
+  assert.match(readme, /config\.json/, "the README must document the config.json Credential Source");
+  assert.match(readme, /--no-mcp/, "the README must document the disabled-MCP fallback");
+  assert.match(readme, /~\/\.pi\/agent\/mcp\.json/, "the README must name Pi's mcp.json fallback");
+  assert.match(readme, /Non-blocking guarantee/);
+  assert.match(readme, /Prompts, messages, transcripts, tool arguments, and tool outputs are never/);
 });
 
 test("the shared runtime stays zero-dependency and free of duplicated plumbing", async () => {
