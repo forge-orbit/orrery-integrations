@@ -85,10 +85,13 @@ jobs:
       - name: Stage release archives and checksums
         run: node scripts/package-release.mjs
 
-      - name: Dry-run npm publish
+      - name: Dry-run package staging and npm tarball
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         working-directory: packages/installer
-        run: npm publish --dry-run --access public
+        run: |
+          npm pack --dry-run
+          test -f bundles/gemini-cli/gemini-extension.json
+          test ! -d bundles/bundles
 
       - name: Publish @forge-orbit/orrery-integrations via OIDC with provenance
         if: github.event_name == 'push' || !inputs.dry_run

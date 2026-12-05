@@ -4,6 +4,38 @@ Installable bundles that connect AI coding harnesses to [Orrery](https://github.
 
 Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy. Wave 2 and Wave 3 **In-Process Integrations** (`Pi`, `OpenCode V2`, `Hermes`) load directly inside the Harness's native runtime, registering remote Streamable HTTP `/mcp` and a native `orrery_wait_for_input` tool with zero external runtime dependencies.
 
+## Quick Install
+
+Install and configure Orrery for your AI coding Harnesses with one command (requires Node.js 22+):
+
+```sh
+npx @forge-orbit/orrery-integrations
+```
+
+The interactive TUI detects installed Harnesses on `PATH`, installs the selected Orrery Integrations through each Harness's native CLI, writes `~/.config/orrery/config.json` plus a `0600` `agent.key` (`%APPDATA%\orrery` on Windows), and verifies `/mcp` connectivity. It never prints a raw key and warns if ambient `ORRERY_*` variables override `config.json`.
+
+You can also invoke the `orrery-install` alias or run non-interactively:
+
+```sh
+npx --package @forge-orbit/orrery-integrations orrery-install
+npx @forge-orbit/orrery-integrations --list
+npx @forge-orbit/orrery-integrations --harness claude-code,codex --dry-run
+
+npx @forge-orbit/orrery-integrations \
+  --all-detected \
+  --url https://orrery.example.com \
+  --key-env ORRERY_API_KEY \
+  --yes
+
+printf '%s\n' "$ORRERY_API_KEY" | npx @forge-orbit/orrery-integrations \
+  --harness claude-code,codex \
+  --url https://orrery.example.com \
+  --key-stdin \
+  --yes
+```
+
+Raw `--key <secret>` is intentionally unsupported because it leaks into `ps` and shell history; use `--key-stdin`, `--key-env`, or `--key-file`. See [`packages/installer/README.md`](packages/installer/README.md) for every flag and per-Harness command.
+
 ## Supported Harnesses
 
 | Harness | Integration | Status | Distribution | Directory |
@@ -22,6 +54,8 @@ Every **Bridge Integration** translates a **Harness**'s native lifecycle events 
 All six Bridge Integrations and the Pi/OpenCode In-Process Integrations require Node.js 22+ on the machine running the Harness and have zero external runtime npm dependencies (Pi and OpenCode consume host-provided `peerDependencies`). Hermes requires Python 3.10+ and uses only the standard library. Devin Cloud is a remote `/mcp` connection and installs nothing locally.
 
 ## Credentials & Prerequisites
+
+`npx @forge-orbit/orrery-integrations` writes the recommended local `config.json` Credential Source for you automatically. If you are installing manually or running in CI/containers:
 
 1. Create an agent identity in your Orrery instance and issue a workspace-scoped API key.
 2. Provide a **Credential Source**. Every Integration resolves connection details from exactly one source: the process environment or a local Orrery config file. Values from the two are **never mixed**.
@@ -79,42 +113,9 @@ If **any** of `ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_AGENT_KEY`, `ORRERY_API_KE
 
 Gemini CLI's extension manifest handles its environment sanitizer in two layers: `settings` allowlists the four canonical credential variables (`ORRERY_URL`, `ORRERY_API_KEY`, `ORRERY_API_KEY_FILE`, `ORRERY_CONFIG_FILE`) for lifecycle hooks, while `mcpServers.orrery.env` forwards all credential variables — including the `ORRERY_AGENT_KEY` aliases, `XDG_CONFIG_HOME`, and `APPDATA` — to the MCP transport.
 
-## Quick Install
+## Manual per-Harness Install
 
-### Interactive TUI (recommended)
-
-The installer package detects installed Harnesses, installs the selected Orrery Integrations through each Harness's native CLI, writes an ADR 0001 Credential Source, and verifies `/mcp` connectivity:
-
-```sh
-npx @forge-orbit/orrery-integrations
-# or:
-npx --package @forge-orbit/orrery-integrations orrery-install
-```
-
-The TUI pre-selects detected Harnesses, prompts for `ORRERY_URL` and a masked API key, and writes `~/.config/orrery/config.json` plus a `0600` `agent.key` (`%APPDATA%\orrery` on Windows). It never prints a raw key. If ambient `ORRERY_*` variables are set, it warns that the environment Credential Source overrides `config.json`.
-
-Scripted and copy-paste use:
-
-```sh
-npx @forge-orbit/orrery-integrations --list
-npx @forge-orbit/orrery-integrations --list --json
-npx @forge-orbit/orrery-integrations --harness pi --dry-run
-npx @forge-orbit/orrery-integrations \
-  --all-detected \
-  --url https://orrery.example.com \
-  --key-env ORRERY_API_KEY \
-  --yes
-
-printf '%s\n' "$ORRERY_API_KEY" | npx @forge-orbit/orrery-integrations \
-  --harness claude-code,codex \
-  --url https://orrery.example.com \
-  --key-stdin \
-  --yes
-```
-
-Raw `--key <secret>` is intentionally unsupported because it leaks into `ps` and shell history. Use `--key-stdin`, `--key-env`, or `--key-file`; `--dry-run` prints exact planned writes and install commands without mutating disk. See [`packages/installer/README.md`](packages/installer/README.md) for every flag and per-Harness command.
-
-Each Harness also ships its own README with full setup, environment forwarding, and troubleshooting details.
+Prefer the [interactive installer](#quick-install) above for automatic detection and credential setup. Each Harness also ships its own README with full manual setup, environment forwarding, and troubleshooting details.
 
 ### Claude Code
 
@@ -307,6 +308,10 @@ pnpm run smoke:installed WORKSPACE_ID PROJECT_ID
 ```
 
 The `Installed-package coverage` table records each dimension as `pass`, `package`, `registration`, `artifact`, or `explicit`. `package` means the CLI was absent or skipped and the packaged hook/MCP commands were exercised directly. The other non-`pass` levels are used when a provider quota, account policy, or missing login blocks the model path; they are not install failures.
+
+### Releasing
+
+Pushing a semver tag (`vX.Y.Z`) matching `package.json` and `packages/installer/package.json` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the Node 22, Python 3.12, and inbox-claim suites, publishes `@forge-orbit/orrery-integrations` to npmjs via OIDC Trusted Publishing with `--provenance`, and creates a GitHub Release with all ten `.tar.gz` archives and `SHA256SUMS`.
 
 ## License
 
