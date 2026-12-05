@@ -672,6 +672,7 @@ test("every Bridge Integration bundles a byte-for-byte copy of the shared runtim
 
 test("every In-Process Integration bundles a byte-for-byte copy of the in-process core", async () => {
   const ids = await inProcessIntegrations();
+  assert.ok(ids.includes("opencode"), "opencode must be discovered as an In-Process Integration");
   for (const name of IN_PROCESS_SHARED_MODULES) {
     const canonical = readFileSync(resolve(ROOT, "shared", name));
     for (const id of ids) {
@@ -687,6 +688,73 @@ test("every In-Process Integration bundles a byte-for-byte copy of the in-proces
       );
     }
   }
+});
+
+test("OpenCode ships a standalone zero-dependency V2 plugin package", async () => {
+  const source = "harnesses/opencode";
+  const { version } = readJson("package.json");
+  const manifest = readJson(`${source}/package.json`);
+
+  assert.equal(manifest.name, "@forge-orbit/opencode-orrery");
+  assert.equal(manifest.version, version, "the package version must match the repository version");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(typeof manifest.description, "string");
+  assert.ok(manifest.description.trim().length > 0);
+  assert.match(manifest.repository?.url ?? "", /^https:\/\/github\.com\/forge-orbit\/orrery-integrations/);
+  assert.deepEqual(manifest.keywords, ["opencode", "opencode-plugin", "orrery", "mcp"]);
+  assert.deepEqual(manifest.exports, {
+    ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
+  });
+  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.peerDependencies, { "@opencode/plugin": "*" });
+  assert.equal(Object.hasOwn(manifest, "dependencies"), false,
+    "an In-Process Integration must not install runtime dependencies");
+  assert.equal(Object.hasOwn(manifest, "devDependencies"), false,
+    "the package must run without a build step or installed tooling");
+
+  for (const file of [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "src/index.test.mjs",
+    "README.md",
+    "src/shared/credentials.mjs",
+    "src/shared/inbox-wait.mjs",
+    "src/shared/hook-runtime.mjs",
+  ]) {
+    assert.ok(existsSync(resolve(ROOT, source, file)), `expected ${source}/${file} to exist`);
+  }
+
+  const runtime = readText(`${source}/src/index.mjs`);
+  assert.match(runtime, /from "\.\/shared\/credentials\.mjs"/);
+  assert.match(runtime, /from "\.\/shared\/inbox-wait\.mjs"/);
+  assert.match(runtime, /from "\.\/shared\/hook-runtime\.mjs"/);
+  assert.match(runtime, /import\("@opencode\/plugin"\)/,
+    "the runtime must resolve the host SDK dynamically");
+  assert.ok(!runtime.includes("../../"), "the runtime must not import the monorepo shared core");
+  for (const match of runtime.matchAll(/from\s+"([^"]+)"/g)) {
+    assert.ok(match[1].startsWith("./") || match[1].startsWith("node:"),
+      `unexpected runtime import ${match[1]}`);
+  }
+
+  const declarations = readText(`${source}/src/index.d.ts`);
+  assert.match(declarations, /export default plugin;/);
+  assert.ok(!declarations.includes("../../"), "declarations must not reference the monorepo");
+  assert.ok(!/\bfrom\s+"\.\.\//.test(declarations), "declarations must not escape the package");
+
+  const readme = readText(`${source}/README.md`);
+  assert.match(readme, /opencode plugin add @forge-orbit\/opencode-orrery/);
+  assert.match(readme, /\{env:\.\.\.\}/);
+  assert.match(readme, /\{file:\.\.\.\}/);
+  assert.match(readme, /ADR 0001/);
+  assert.match(readme, /never mix/i);
+  assert.match(readme, /multi-location/i);
+  assert.match(readme, /oauth: false/);
+  assert.match(readme, /codemode: false/);
+  assert.match(readme, /tool inputs/i);
+  assert.match(readme, /prompts/i);
+
+  assert.ok((await inProcessIntegrations()).includes("opencode"));
 });
 
 test("the shared runtime stays zero-dependency and free of duplicated plumbing", async () => {
