@@ -139,6 +139,7 @@ export interface OrreryExtensionOptions {
   env?: OrreryEnv;
   platform?: string;
   harnessVersion?: string | null;
+  resolveHarnessVersionImpl?: () => Promise<string | null | undefined>;
   hookTimeoutMs?: number;
   shutdownTimeoutMs?: number;
   mcpTimeoutMs?: number;

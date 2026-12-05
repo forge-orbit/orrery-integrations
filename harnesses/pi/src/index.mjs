@@ -113,6 +113,7 @@ function positiveTimeout(value, fallback) {
  * @param {Record<string, string | undefined>} [options.env] credential and delivery environment
  * @param {string} [options.platform] platform for Credential Source paths
  * @param {string | null} [options.harnessVersion] injected Pi version; omit to import `VERSION`
+ * @param {() => Promise<string | null | undefined>} [options.resolveHarnessVersionImpl] version resolver override
  * @param {number} [options.hookTimeoutMs] per-report HTTP timeout, default 2000
  * @param {number} [options.shutdownTimeoutMs] bounded `run_ended` flush, default 1500
  * @param {(overrides?: object) => Promise<{ url: string | URL, key: string }>} [options.resolveCredentialsImpl]
@@ -149,17 +150,20 @@ export function createOrreryExtension(options = {}) {
   // the host package is unavailable (for example under root `npm test`).
   const versionReady = Object.hasOwn(options, "harnessVersion")
     ? Promise.resolve(state.harnessVersion)
-    : import(HOST_PACKAGE)
-      .then((module) => {
-        state.harnessVersion = trimmed(module?.VERSION);
+    : Promise.resolve()
+      .then(() => (
+        options.resolveHarnessVersionImpl
+          ? options.resolveHarnessVersionImpl()
+          : import(HOST_PACKAGE).then((module) => module?.VERSION)
+      ))
+      .then((version) => {
+        state.harnessVersion = trimmed(version);
         return state.harnessVersion;
       })
       .catch(() => null);
 
-  function rememberModel(ctx, force = false) {
-    const next = formatModel(ctx?.model);
-    if (next === null) return;
-    if (force || state.model === null) state.model = next;
+  function rememberModel(ctx) {
+    if (state.model === null) state.model = formatModel(ctx?.model);
   }
 
   function reportFor(event, id) {
@@ -171,17 +175,23 @@ export function createOrreryExtension(options = {}) {
     });
   }
 
+  /** Delivery options shared by fire-and-forget sends and shutdown flushes. */
+  function deliveryOptions(timeoutMs) {
+    return {
+      env,
+      platform,
+      resolveCredentialsImpl: resolver,
+      fetchImpl: options.fetchImpl,
+      timeoutMs,
+    };
+  }
+
   /** Start one report without waiting for it to settle. */
   function send(report, timeoutMs = hookTimeoutMs) {
     if (report === null) return;
     try {
-      void Promise.resolve(deliverReportImpl(report, {
-        env,
-        platform,
-        resolveCredentialsImpl: resolver,
-        fetchImpl: options.fetchImpl,
-        timeoutMs,
-      })).catch(() => false);
+      void Promise.resolve(deliverReportImpl(report, deliveryOptions(timeoutMs)))
+        .catch(() => false);
     } catch {
       // Telemetry is best-effort and must never surface into a Pi turn.
     }
@@ -197,13 +207,8 @@ export function createOrreryExtension(options = {}) {
     });
     try {
       return await Promise.race([
-        Promise.resolve(deliverReportImpl(report, {
-          env,
-          platform,
-          resolveCredentialsImpl: resolver,
-          fetchImpl: options.fetchImpl,
-          timeoutMs,
-        })).catch(() => false),
+        Promise.resolve(deliverReportImpl(report, deliveryOptions(timeoutMs)))
+          .catch(() => false),
         bound,
       ]);
     } catch {
@@ -235,7 +240,7 @@ export function createOrreryExtension(options = {}) {
   }
 
   function onSessionStart(event, ctx) {
-    rememberModel(ctx, true);
+    state.model = formatModel(ctx?.model);
     maybeNotify(ctx);
     const id = nativeSessionId(ctx);
     if (id === null) return;
@@ -277,6 +282,7 @@ export function createOrreryExtension(options = {}) {
       : null;
     state.activeSessionId = null;
     state.started = false;
+    state.model = null;
     if (ended !== null) await flush(ended, shutdownTimeoutMs);
   }
 
@@ -295,7 +301,7 @@ export function createOrreryExtension(options = {}) {
       const key = trimmed(resolved?.key);
       if (key === null) throw new CredentialError("unconfigured", "Orrery is not configured.");
       const url = withPath(resolved.url, "/mcp").href;
-      pi.registerMcpServer(MCP_SERVER_NAME, {
+      await pi.registerMcpServer(MCP_SERVER_NAME, {
         url,
         headers: { Authorization: `Bearer ${key}` },
         exposure: "direct",
@@ -377,27 +383,21 @@ export function createOrreryExtension(options = {}) {
   function setup(pi) {
     if (pi === null || typeof pi !== "object") return Promise.resolve();
     if (typeof pi.on === "function") {
-      pi.on("session_start", onSessionStart);
-      pi.on("before_agent_start", onRunStart);
-      pi.on("agent_start", onRunStart);
-      pi.on("turn_start", onHeartbeat);
-      pi.on("tool_execution_start", onHeartbeat);
-      pi.on("tool_execution_end", onHeartbeat);
-      pi.on("agent_settled", onHeartbeat);
+      const handlers = {
+        run_started: onRunStart,
+        run_heartbeat: onHeartbeat,
+        run_ended: onSessionShutdown,
+      };
+      for (const [eventName, event] of Object.entries(EVENT_MAP)) {
+        pi.on(eventName, eventName === "session_start" ? onSessionStart : handlers[event]);
+      }
       pi.on("model_select", onModelSelect);
-      pi.on("session_shutdown", onSessionShutdown);
     }
     registerWaitTool(pi);
-    const ready = registerMcpServer(pi).catch(() => {
-      state.mcp = {
-        status: "failed",
-        warning:
-          "Orrery could not register its MCP server for this session. "
-          + "Add the Orrery server to ~/.pi/agent/mcp.json and reload Pi.",
-      };
-    });
-    void versionReady;
-    return ready;
+    const ready = registerMcpServer(pi);
+    // Pi awaits an async factory before `session_start`, so both the host
+    // VERSION import and MCP registration settle before the first report.
+    return Promise.all([ready, versionReady]).then(() => undefined);
   }
 
   // The factory result is callable like Pi's own extension factories, and also

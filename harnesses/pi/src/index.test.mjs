@@ -129,6 +129,16 @@ async function configFixture(t, baseUrl, key = "disk-key") {
   return { configFile, key };
 }
 
+/** Poll until `predicate` is true, failing the test after `timeoutMs`. */
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(10);
+  }
+  assert.fail("timed out waiting for the expected loopback request");
+}
+
 test("formatModel keeps provider/id, falls back to the model id, and never invents a model", () => {
   assert.equal(formatModel({ provider: "anthropic", id: "claude-sonnet" }), "anthropic/claude-sonnet");
   assert.equal(formatModel({ provider: " anthropic ", id: " claude-sonnet " }), "anthropic/claude-sonnet");
@@ -256,6 +266,77 @@ test("lifecycle hooks deduplicate starts, restart after shutdown or /new, and ca
     "prompts, system prompts, tool arguments, and tool results must never be transmitted");
 });
 
+test("setup awaits an asynchronous harnessVersion resolution before the first report", async () => {
+  let releaseVersion;
+  const versionGate = new Promise((resolve) => {
+    releaseVersion = resolve;
+  });
+  const reports = [];
+  const extension = createOrreryExtension({
+    env: {},
+    platform: "linux",
+    resolveHarnessVersionImpl: async () => {
+      await versionGate;
+      return "1.9.0";
+    },
+    resolveCredentialsImpl: unconfigured,
+    deliverReportImpl: async (report) => {
+      reports.push(report);
+      return true;
+    },
+  });
+  const pi = createMockPi();
+  let setupSettled = false;
+  const setup = extension.setup(pi.api).then(() => {
+    setupSettled = true;
+  });
+
+  try {
+    await sleep(20);
+    assert.equal(setupSettled, false, "setup must await VERSION resolution");
+    releaseVersion();
+    await setup;
+    assert.equal(setupSettled, true);
+    assert.equal(extension.state.harnessVersion, "1.9.0");
+
+    await pi.emit("session_start", { reason: "startup" }, ctxFor());
+    assert.equal(reports[0].harnessVersion, "1.9.0");
+  } finally {
+    releaseVersion();
+  }
+});
+
+test("a new session without a model clears the previous session's model", async () => {
+  const reports = [];
+  const extension = createOrreryExtension({
+    env: {},
+    platform: "linux",
+    harnessVersion: "1.8.0",
+    resolveCredentialsImpl: unconfigured,
+    deliverReportImpl: async (report) => {
+      reports.push(report);
+      return true;
+    },
+  });
+  const pi = createMockPi();
+  await extension.setup(pi.api);
+
+  await pi.emit("session_start", { reason: "startup" }, ctxFor({
+    model: { provider: "anthropic", id: "claude-sonnet" },
+  }));
+  assert.equal(reports.at(-1).model, "anthropic/claude-sonnet");
+
+  await pi.emit("session_shutdown", { reason: "new" }, ctxFor({
+    model: { provider: "anthropic", id: "claude-sonnet" },
+  }));
+  assert.equal(reports.at(-1).event, "run_ended");
+
+  await pi.emit("session_start", { reason: "new" }, ctxFor({ id: "session-2", model: null }));
+  assert.equal(reports.at(-1).event, "run_started");
+  assert.equal(reports.at(-1).runKey.nativeSessionId, "session-2");
+  assert.equal(reports.at(-1).model, null, "a model from a previous session must not leak");
+});
+
 test("lifecycle reporting never blocks a Pi turn against a stalled server", {
   timeout: 10_000,
 }, async (t) => {
@@ -340,6 +421,104 @@ test("session_shutdown awaits run_ended and bounds a stalled flush", async () =>
   assert.ok(elapsed < 1000, `shutdown must never hang, took ${elapsed}ms`);
 });
 
+test("lifecycle reports reach a real reverse-proxied hook endpoint with allowlisted JSON", {
+  timeout: 10_000,
+}, async (t) => {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    requests.push({
+      method: request.method,
+      url: request.url,
+      headers: request.headers,
+      body,
+    });
+    response.writeHead(202, { "Content-Type": "text/plain" });
+    response.end("accepted");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const extension = createOrreryExtension({
+    env: {
+      ORRERY_URL: `http://127.0.0.1:${server.address().port}/orrery`,
+      ORRERY_API_KEY: "hook-secret",
+    },
+    platform: "linux",
+    harnessVersion: "1.8.0",
+  });
+  const pi = createMockPi();
+  await extension.setup(pi.api);
+  await pi.emit("session_start", {
+    reason: "startup",
+    prompt: "SECRET_PROMPT",
+  }, ctxFor({ model: { provider: "anthropic", id: "claude-sonnet" } }));
+
+  await waitFor(() => requests.length === 1);
+  const [request] = requests;
+  assert.equal(request.method, "POST");
+  assert.equal(request.url, "/orrery/api/runs/hook");
+  assert.equal(request.headers.authorization, "Bearer hook-secret");
+
+  const body = JSON.parse(request.body);
+  assert.deepEqual(Object.keys(body), [
+    "schema",
+    "event",
+    "runKey",
+    "model",
+    "harnessVersion",
+    "at",
+  ]);
+  assert.equal(body.schema, "orrery.run.hook.v1");
+  assert.equal(body.event, "run_started");
+  assert.deepEqual(body.runKey, { harness: "pi", nativeSessionId: "session-1" });
+  assert.equal(body.model, "anthropic/claude-sonnet");
+  assert.equal(body.harnessVersion, "1.8.0");
+  assert.match(body.at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.ok(!request.body.includes("SECRET_PROMPT"),
+    "hook payloads must never carry prompts");
+});
+
+test("lifecycle reporting refuses a hook redirect without following it", {
+  timeout: 10_000,
+}, async (t) => {
+  const seen = [];
+  const server = createServer((request, response) => {
+    seen.push(request.url);
+    request.resume();
+    response.writeHead(302, { location: "http://127.0.0.1:1/evil" });
+    response.end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const extension = createOrreryExtension({
+    env: {
+      ORRERY_URL: `http://127.0.0.1:${server.address().port}/orrery`,
+      ORRERY_API_KEY: "hook-secret",
+    },
+    platform: "linux",
+    harnessVersion: "1.8.0",
+  });
+  const pi = createMockPi();
+  await extension.setup(pi.api);
+  await pi.emit("session_start", { reason: "startup" }, ctxFor());
+
+  await waitFor(() => seen.length >= 1);
+  await sleep(50);
+  assert.deepEqual(seen, ["/orrery/api/runs/hook"],
+    "a redirect must never replay the bearer key to another target");
+});
+
 test("MCP registration uses exposure direct and preserves a reverse-proxy subpath", async () => {
   const extension = createOrreryExtension({
     env: {},
@@ -385,15 +564,18 @@ test("MCP registration resolves the config.json Credential Source without ambien
   assert.equal(pi.servers[0].config.headers.Authorization, `Bearer ${key}`);
 });
 
-test("MCP registration degrades gracefully when the runtime is absent or throws", async () => {
-  for (const mode of ["absent", "throws"]) {
-    const pi = createMockPi({
-      registerMcpServer: mode === "absent"
-        ? "absent"
-        : () => {
-          throw new Error("--no-mcp replaced the MCP runtime");
-        },
-    });
+test("MCP registration degrades gracefully when the runtime is absent, throws, or rejects", async () => {
+  const runtime = {
+    absent: "absent",
+    throws: () => {
+      throw new Error("--no-mcp replaced the MCP runtime");
+    },
+    rejects: async () => {
+      throw new Error("the replacement MCP runtime rejected registration");
+    },
+  };
+  for (const mode of Object.keys(runtime)) {
+    const pi = createMockPi({ registerMcpServer: runtime[mode] });
     const extension = createOrreryExtension({
       env: {},
       platform: "linux",
@@ -416,11 +598,13 @@ test("MCP registration degrades gracefully when the runtime is absent or throws"
 test("headless contexts never call UI methods and warnings are guarded by hasUI", async () => {
   function fixture() {
     let calls = 0;
+    let resolverCalls = 0;
     const extension = createOrreryExtension({
       env: {},
       platform: "linux",
       harnessVersion: "1.8.0",
       resolveCredentialsImpl: async () => {
+        resolverCalls += 1;
         throw new Error("MCP disabled");
       },
       deliverReportImpl: async () => true,
@@ -429,12 +613,15 @@ test("headless contexts never call UI methods and warnings are guarded by hasUI"
       extension,
       ui: { notify() { calls += 1; } },
       calls: () => calls,
+      resolverCalls: () => resolverCalls,
     };
   }
 
   const headless = fixture();
-  const headlessPi = createMockPi({ registerMcpServer: "absent" });
+  const headlessPi = createMockPi();
   await headless.extension.setup(headlessPi.api);
+  assert.equal(headless.extension.state.mcp.status, "failed");
+  assert.equal(headless.resolverCalls(), 1, "the failing resolver path must be reached");
   await headlessPi.emit("session_start", { reason: "startup" }, ctxFor({
     hasUI: false,
     ui: headless.ui,
@@ -442,8 +629,10 @@ test("headless contexts never call UI methods and warnings are guarded by hasUI"
   assert.equal(headless.calls(), 0, "hasUI false must never call ctx.ui.*");
 
   const visible = fixture();
-  const visiblePi = createMockPi({ registerMcpServer: "absent" });
+  const visiblePi = createMockPi();
   await visible.extension.setup(visiblePi.api);
+  assert.equal(visible.extension.state.mcp.status, "failed");
+  assert.equal(visible.resolverCalls(), 1);
   await visiblePi.emit("session_start", { reason: "startup" }, ctxFor({
     hasUI: true,
     ui: visible.ui,
@@ -627,16 +816,20 @@ test("the native wait tool refuses a 302 redirect", async (t) => {
   assert.deepEqual(seen, ["/mcp"], "a redirect must never be followed");
 });
 
-test("the native wait tool surfaces an actionable unconfigured error without a key", async () => {
+test("the native wait tool surfaces an actionable unconfigured error without a key", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "orrery-pi-missing-config-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const missingConfig = join(directory, "missing.json");
+
   const extension = createOrreryExtension({
-    env: {},
+    env: { ORRERY_CONFIG_FILE: missingConfig },
     platform: "linux",
     harnessVersion: "1.8.0",
-    resolveCredentialsImpl: unconfigured,
     deliverReportImpl: async () => true,
   });
   const pi = createMockPi();
   await extension.setup(pi.api);
+  assert.equal(extension.state.mcp.status, "unconfigured");
   const tool = pi.tools.get("orrery_wait_for_input");
 
   await assert.rejects(
@@ -646,6 +839,11 @@ test("the native wait tool surfaces an actionable unconfigured error without a k
       runId: "run-1",
       sessionId: "session-1",
     }, undefined, undefined, ctxFor()),
-    /Orrery is not configured/,
+    (error) => {
+      assert.match(error.message, /Orrery is not configured/);
+      assert.ok(error.message.includes(missingConfig),
+        "the error must name the missing config file");
+      return true;
+    },
   );
 });
