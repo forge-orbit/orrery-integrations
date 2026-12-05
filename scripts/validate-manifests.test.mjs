@@ -1004,13 +1004,13 @@ test("the installer CLI is publishable, isolates @clack/prompts, and reuses the 
   assert.equal(manifest.type, "module");
   assert.equal(manifest.license, "MIT");
   assert.equal(typeof manifest.description, "string");
-  assert.equal(manifest.repository.url, "https://github.com/forge-orbit/orrery-integrations.git");
+  assert.equal(manifest.repository.url, "git+https://github.com/forge-orbit/orrery-integrations.git");
   assert.equal(manifest.repository.directory, "packages/installer");
   assert.deepEqual(manifest.publishConfig, { access: "public" });
   assert.deepEqual(manifest.engines, { node: ">=22" });
   assert.deepEqual(manifest.bin, {
-    "orrery-integrations": "./bin/orrery-integrations.mjs",
-    "orrery-install": "./bin/orrery-integrations.mjs",
+    "orrery-integrations": "bin/orrery-integrations.mjs",
+    "orrery-install": "bin/orrery-integrations.mjs",
   });
   assert.deepEqual(manifest.dependencies, { "@clack/prompts": "^1.9.0" });
   assert.ok(manifest.files.includes("bin"));
