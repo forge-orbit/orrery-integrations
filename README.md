@@ -2,7 +2,7 @@
 
 Installable bundles that connect AI coding harnesses to [Orrery](https://github.com/forge-orbit/orrery) — self-hosted project management for teams of humans and AI agents.
 
-Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy.
+Every **Bridge Integration** translates a **Harness**'s native lifecycle events onto Orrery's language-neutral `orrery.run.hook.v1` contract (`POST /api/runs/hook`) and connects the Harness to Orrery's static `/mcp` endpoint through a bundled stdio proxy. Wave 2 **In-Process Integrations** (`Pi`, `OpenCode V2`) load directly inside the Harness's native SDK runtime, registering remote Streamable HTTP `/mcp` and a native `orrery_wait_for_input` tool with zero external runtime dependencies.
 
 ## Supported Harnesses
 
@@ -15,11 +15,11 @@ Every **Bridge Integration** translates a **Harness**'s native lifecycle events 
 | **Gemini CLI** | Bridge Integration | Ready | Gemini CLI extension (clone or release archive) | [`harnesses/gemini-cli/`](harnesses/gemini-cli/) |
 | **Google Antigravity** | Bridge Integration | Ready | Antigravity plugin | [`harnesses/antigravity/`](harnesses/antigravity/) |
 | **Devin Cloud** | Cloud MCP Integration | Ready | Devin Customize remote MCP + skill | [`harnesses/devin-cloud/`](harnesses/devin-cloud/) |
-| **Pi** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
-| **OpenCode** | In-Process Integration | Planned (Wave 2) | npm | _coming soon_ |
+| **Pi** | In-Process Integration | Ready | npm (`@forge-orbit/pi-orrery`) / `pi install` | [`harnesses/pi/`](harnesses/pi/) |
+| **OpenCode (V2)** | In-Process Integration | Ready | npm (`@forge-orbit/opencode-orrery`) / `opencode plugin add` | [`harnesses/opencode/`](harnesses/opencode/) |
 | **Hermes** | In-Process Integration | Planned (Wave 3) | PyPI | _coming soon_ |
 
-All six Bridge Integrations require Node.js 22+ on the machine running the Harness and have zero external npm dependencies. Devin Cloud is a remote `/mcp` connection and installs nothing locally.
+All six Bridge Integrations and both Wave 2 In-Process Integrations require Node.js 22+ on the machine running the Harness and have zero external runtime npm dependencies (Pi and OpenCode consume host-provided `peerDependencies`). Devin Cloud is a remote `/mcp` connection and installs nothing locally.
 
 ## Credentials & Prerequisites
 
@@ -143,6 +143,29 @@ devin plugins install forge-orbit/orrery-integrations#harnesses/devin-cloud
 Devin Cloud has no local hooks or stdio proxy; the bundled `orrery-workflow` skill teaches the session to use explicit run check-in tools.
 
 See [`harnesses/devin-cloud/README.md`](harnesses/devin-cloud/README.md).
+
+### Pi (`@forge-orbit/pi-orrery`)
+
+```sh
+pi install npm:@forge-orbit/pi-orrery
+# or from a local checkout:
+pi install ./harnesses/pi
+```
+
+Use a global install (without `-l`) so Project Trust does not block the package across repositories. The In-Process Integration reports lifecycle events fire-and-forget (with a bounded flush on `session_shutdown`), registers Orrery's remote `/mcp` endpoint with `exposure: "direct"`, and exposes native `orrery_wait_for_input`.
+
+See [`harnesses/pi/README.md`](harnesses/pi/README.md).
+
+### OpenCode V2 (`@forge-orbit/opencode-orrery`)
+
+```sh
+opencode plugin add @forge-orbit/opencode-orrery
+# or reference ./harnesses/opencode in opencode.json
+```
+
+The In-Process Integration subscribes non-blockingly to OpenCode V2's session event stream (with multi-location deduplication and full parent/child subagent correlation), registers Orrery's Streamable HTTP `/mcp` server (`oauth: false`, `codemode: false`), and exposes native `orrery_wait_for_input`. In addition to environment and `config.json` Credential Sources, OpenCode also supports per-plugin `options` in `opencode.json` (`{env:...}` / `{file:...}`) under the same strict non-mixing rules.
+
+See [`harnesses/opencode/README.md`](harnesses/opencode/README.md).
 
 ## Inbox replies
 
