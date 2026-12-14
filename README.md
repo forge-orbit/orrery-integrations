@@ -318,7 +318,7 @@ The `Installed-package coverage` table records each dimension as `pass`, `packag
 
 ### Releasing
 
-Pushing a semver tag (`vX.Y.Z`) matching `package.json`, `packages/installer/package.json`, `harnesses/opencode/package.json`, and `harnesses/pi/package.json` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the Node 22, Python 3.12, and inbox-claim suites, publishes `@forge-orbit/orrery-integrations` to npmjs via OIDC Trusted Publishing with `--provenance`, and creates a GitHub Release with all ten `.tar.gz` archives and `SHA256SUMS`.
+Pushing a semver tag (`vX.Y.Z`) matching `package.json`, `packages/installer/package.json`, `harnesses/opencode/package.json`, and `harnesses/pi/package.json` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the Node 22, Python 3.12, and inbox-claim suites, publishes `@forge-orbit/orrery-integrations`, `@forge-orbit/opencode-orrery`, and `@forge-orbit/pi-orrery` to npmjs via OIDC Trusted Publishing with `--provenance`, and creates a GitHub Release with all ten `.tar.gz` archives and `SHA256SUMS`.
 
 ## License
 
