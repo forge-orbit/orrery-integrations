@@ -46,7 +46,8 @@ Requires Node.js 22 or later.
 - **Lifecycle hooks** (`hooks/hooks.json` -> `scripts/report-hook.mjs`): reports `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, and `SessionEnd` to `POST /api/runs/hook` (`orrery.run.hook.v1`).
 - **Orrery MCP** (`.mcp.json`) runs the bundled Node.js transport and connects to the configured Orrery instance. Both the transport and the hooks accept an inline API key or a key file.
 - **Inbox replies** use `orrery_wait_for_input` to wait inside the running harness after `ask_for_input`. The tool checks for the answer and renews the matching lease when needed.
-- **Shared runtime** (`scripts/credentials.mjs`, `scripts/mcp-stdio.mjs`, `scripts/hook-runtime.mjs`): synced verbatim from the repository's `shared/` directory and verified byte-for-byte by `npm test`.
+- **Workflow skill** (`skills/orrery-workflow/SKILL.md`): teaches the issue lifecycle (`claim_issue` -> `update_issue` -> `ask_for_input` + `orrery_wait_for_input` -> `stop_session`). Installing via `npx @forge-orbit/orrery-integrations` also writes the canonical copy to `~/.agents/skills/orrery-workflow` and symlinks `~/.claude/skills/orrery-workflow` to it.
+- **Shared runtime** (`scripts/credentials.mjs`, `scripts/inbox-wait.mjs`, `scripts/mcp-stdio.mjs`, `scripts/hook-runtime.mjs`): synced verbatim from the repository's `shared/` directory and verified byte-for-byte by `npm test`.
 
 ## Environment Variables
 

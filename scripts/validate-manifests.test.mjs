@@ -10,6 +10,8 @@ import {
   IN_PROCESS_SHARED_MODULES,
   INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
+  SHARED_SKILL_NAME,
+  SHARED_SKILL_RELATIVE_PATH,
   bridgeIntegrations,
   inProcessIntegrations,
   installerPackageExists,
@@ -157,6 +159,7 @@ test("Codex marketplace and plugin manifests are valid and consistent", () => {
     const manifest = readJson(`${entry.source.path}/.codex-plugin/plugin.json`);
     assert.equal(manifest.name, entry.name);
     assert.equal(manifest.version, entry.version);
+    assert.equal(manifest.skills, "./skills/");
     assert.equal(manifest.mcpServers, "./.mcp.json");
     assert.equal(manifest.hooks, "./hooks/hooks.json");
 
@@ -697,6 +700,48 @@ test("every JS In-Process Integration bundles a byte-for-byte copy of the in-pro
   }
 });
 
+test("every local Integration bundles a byte-for-byte copy of the canonical orrery-workflow skill", async () => {
+  const canonicalRel = `shared/${SHARED_SKILL_RELATIVE_PATH}`;
+  const { fields, body } = skillFrontmatter(canonicalRel);
+  assert.deepEqual(Object.keys(fields).toSorted(), ["description", "name"],
+    "the shared skill frontmatter must stay minimal");
+  assert.equal(fields.name, SHARED_SKILL_NAME, "the skill name must match its directory");
+  assert.ok(fields.description.length > 0);
+  for (const tool of ["claim_issue", "update_issue", "ask_for_input", "orrery_wait_for_input", "stop_session"]) {
+    assert.ok(body.includes(tool), `the canonical skill must teach ${tool}`);
+  }
+
+  const canonical = readFileSync(resolve(ROOT, canonicalRel));
+  const localIntegrations = [
+    ...await bridgeIntegrations(),
+    ...await inProcessIntegrations(),
+  ].toSorted();
+  assert.deepEqual(
+    localIntegrations,
+    [...ALL_BRIDGE_INTEGRATIONS, ...ALL_IN_PROCESS_INTEGRATIONS].toSorted(),
+  );
+  for (const id of localIntegrations) {
+    const bundled = resolve(ROOT, "harnesses", id, SHARED_SKILL_RELATIVE_PATH);
+    assert.ok(
+      existsSync(bundled),
+      `harnesses/${id}/${SHARED_SKILL_RELATIVE_PATH} is missing; run \`node scripts/sync-shared.mjs\``,
+    );
+    assert.deepEqual(
+      readFileSync(bundled),
+      canonical,
+      `harnesses/${id}/${SHARED_SKILL_RELATIVE_PATH} drifted from ${canonicalRel}; run \`node scripts/sync-shared.mjs\``,
+    );
+  }
+
+  // Devin Cloud has no local hooks or stdio wait tool and keeps its own skill.
+  const cloudSkill = readFileSync(resolve(ROOT, "harnesses", "devin-cloud", SHARED_SKILL_RELATIVE_PATH));
+  assert.notDeepEqual(
+    cloudSkill,
+    canonical,
+    "devin-cloud must keep its cloud-specific skill instead of the local workflow skill",
+  );
+});
+
 test("the Python In-Process Integrations are discovered and never receive JS shared copies", async () => {
   assert.deepEqual(await pythonInProcessIntegrations(), ALL_PYTHON_IN_PROCESS_INTEGRATIONS);
   assert.deepEqual(await inProcessIntegrations(), ALL_IN_PROCESS_INTEGRATIONS);
@@ -720,6 +765,7 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
     "wait_tool.py",
     "setup_cli.py",
     "version.py",
+    SHARED_SKILL_RELATIVE_PATH,
     "README.md",
     "tests/test_hermes.py",
   ]) {
@@ -758,6 +804,8 @@ test("Hermes ships a complete zero-dependency Python In-Process Integration", as
     "the Python Integration must stay standard-library only");
   assert.match(pyproject, /^\[project\.entry-points\."hermes_agent\.plugins"\]$/m);
   assert.match(pyproject, /^orrery = "orrery_hermes:register"$/m);
+  assert.match(pyproject, /^\[tool\.setuptools\.package-data\]$/m);
+  assert.match(pyproject, /^orrery_hermes = \["skills\/\*\/SKILL\.md"\]$/m);
 
   const versionModule = readText(`${source}/version.py`);
   assert.match(versionModule, new RegExp(`^__version__ = "${version.replaceAll(".", "\\.")}"$`, "m"));
@@ -828,13 +876,16 @@ test("the Pi In-Process Integration ships a valid zero-dependency Pi package", a
   assert.equal(manifest.license, "MIT");
   assert.equal(typeof manifest.description, "string");
   assert.ok(manifest.description.trim() !== "", "the Pi package needs a description");
-  assert.equal(manifest.repository?.url, "https://github.com/forge-orbit/orrery-integrations.git");
+  assert.equal(manifest.repository?.url, "git+https://github.com/forge-orbit/orrery-integrations.git");
+  assert.equal(manifest.repository?.directory, "harnesses/pi");
+  assert.deepEqual(manifest.publishConfig, { access: "public" });
+  assert.deepEqual(manifest.engines, { node: ">=22" });
   assert.ok(manifest.keywords?.includes("pi-package"), "pi.dev/packages discovery needs the pi-package keyword");
-  assert.deepEqual(manifest.pi, { extensions: ["./src/index.mjs"] });
+  assert.deepEqual(manifest.pi, { extensions: ["./src/index.mjs"], skills: ["./skills"] });
   assert.deepEqual(manifest.exports, {
     ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
   });
-  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.files, ["src", "!src/**/*.test.mjs", "skills", "README.md"]);
   assert.deepEqual(manifest.peerDependencies, {
     "@earendil-works/pi-coding-agent": "*",
     typebox: "*",
@@ -847,6 +898,7 @@ test("the Pi In-Process Integration ships a valid zero-dependency Pi package", a
   for (const file of [
     "src/index.mjs",
     "src/index.d.ts",
+    SHARED_SKILL_RELATIVE_PATH,
     "README.md",
     ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
   ]) {
@@ -895,12 +947,14 @@ test("OpenCode ships a standalone zero-dependency V2 plugin package", async () =
   assert.equal(manifest.license, "MIT");
   assert.equal(typeof manifest.description, "string");
   assert.ok(manifest.description.trim().length > 0);
-  assert.match(manifest.repository?.url ?? "", /^https:\/\/github\.com\/forge-orbit\/orrery-integrations/);
+  assert.equal(manifest.repository?.url, "git+https://github.com/forge-orbit/orrery-integrations.git");
+  assert.equal(manifest.repository?.directory, "harnesses/opencode");
+  assert.deepEqual(manifest.publishConfig, { access: "public" });
   assert.deepEqual(manifest.keywords, ["opencode", "opencode-plugin", "orrery", "mcp"]);
   assert.deepEqual(manifest.exports, {
     ".": { types: "./src/index.d.ts", import: "./src/index.mjs" },
   });
-  assert.deepEqual(manifest.files, ["src", "README.md"]);
+  assert.deepEqual(manifest.files, ["src", "!src/**/*.test.mjs", "skills", "README.md"]);
   assert.deepEqual(manifest.peerDependencies, { "@opencode/plugin": "*" });
   assert.equal(Object.hasOwn(manifest, "dependencies"), false,
     "an In-Process Integration must not install runtime dependencies");
@@ -911,6 +965,7 @@ test("OpenCode ships a standalone zero-dependency V2 plugin package", async () =
     "src/index.mjs",
     "src/index.d.ts",
     "src/index.test.mjs",
+    SHARED_SKILL_RELATIVE_PATH,
     "README.md",
     ...IN_PROCESS_SHARED_MODULES.map((name) => `src/shared/${name}`),
   ]) {
@@ -1048,6 +1103,11 @@ test("the installer CLI is publishable, isolates @clack/prompts, and reuses the 
       `packages/installer/src/shared/${name} drifted; run \`node scripts/sync-shared.mjs\``,
     );
   }
+  assert.deepEqual(
+    readFileSync(resolve(ROOT, "packages", "installer", "src", "shared", SHARED_SKILL_RELATIVE_PATH)),
+    readFileSync(resolve(ROOT, "shared", SHARED_SKILL_RELATIVE_PATH)),
+    `packages/installer/src/shared/${SHARED_SKILL_RELATIVE_PATH} drifted; run \`node scripts/sync-shared.mjs\``,
+  );
 
   for (const name of readdirSync(resolve(ROOT, "packages", "installer", "src"))) {
     if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;

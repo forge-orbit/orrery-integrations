@@ -12,7 +12,7 @@ Install and configure Orrery for your AI coding Harnesses with one command (requ
 npx @forge-orbit/orrery-integrations
 ```
 
-The interactive TUI detects installed Harnesses on `PATH`, installs the selected Orrery Integrations through each Harness's native CLI, writes `~/.config/orrery/config.json` plus a `0600` `agent.key` (`%APPDATA%\orrery` on Windows), and verifies `/mcp` connectivity. It never prints a raw key and warns if ambient `ORRERY_*` variables override `config.json`.
+The interactive TUI detects installed Harnesses on `PATH`, installs the selected Orrery Integrations through each Harness's native CLI, installs `orrery-workflow` into `~/.agents/skills/orrery-workflow` with symlinks in each selected Harness's skills directory, writes `~/.config/orrery/config.json` plus a `0600` `agent.key` (`%APPDATA%\orrery` on Windows), and verifies `/mcp` connectivity. It never prints a raw key and warns if ambient `ORRERY_*` variables override `config.json`.
 
 You can also add/remove Integrations, change your Orrery server URL, or rotate your API key directly from the CLI (or via the interactive TUI action menu once configured):
 
@@ -229,9 +229,13 @@ Hermes plugins are global/profile-scoped under `~/.hermes/plugins/` and disabled
 
 See [`harnesses/hermes/README.md`](harnesses/hermes/README.md).
 
-## Inbox replies
+## Workflow skill & inbox replies
 
-When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed Integration waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the Harness can call again in the same turn. Keep the Harness running while waiting; if you exit it, resume the conversation to continue.
+Every Integration ships an `orrery-workflow` skill (`skills/orrery-workflow/SKILL.md`) that teaches the agent how to claim issues, report progress via `update_issue`, wait for human decisions, and close out sessions cleanly with `stop_session` (Devin Cloud ships a cloud-specific variant that uses explicit `orrery_run_checkin` and `list_issue_questions` polling).
+
+When you install local Harnesses through `npx @forge-orbit/orrery-integrations`, the installer also writes the canonical skill to `~/.agents/skills/orrery-workflow/SKILL.md` (`%USERPROFILE%\.agents\skills\orrery-workflow\SKILL.md` on Windows) and creates a symlink in each selected Harness's global skills directory (relative symlink on POSIX, directory junction on Windows; existing non-symlink folders are left untouched). Running `npx @forge-orbit/orrery-integrations remove <harness>` removes only Orrery-owned symlinks and cleans up `~/.agents/skills/orrery-workflow` once no Harness symlinks remain. See [`packages/installer/README.md`](packages/installer/README.md#workflow-skill-symlinks) for the full path table.
+
+When a claimed issue needs a human decision on a local Harness, the agent calls `ask_for_input` and then `orrery_wait_for_input`. The installed Integration waits for the inbox response and renews the matching claim when needed. Each wait lasts up to 20 seconds under normal network conditions. If the question is still open, the Harness can call again in the same turn. Keep the Harness running while waiting; if you exit it, resume the conversation to continue.
 
 ## Privacy & Failure Behaviour
 
@@ -268,7 +272,7 @@ The Hermes Python In-Process Integration has its own isolated, zero-dependency s
 python3 -m unittest discover -s harnesses/hermes/tests -p 'test_*.py' -v
 ```
 
-The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; JS In-Process Integrations receive the three modules they import). Hermes ships its own standard-library Python runtime and never receives the JS copies. Each JS Integration carries a verbatim copy in its `scripts/` or `src/shared/` directory because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
+The Bridge and In-Process Integrations share canonical runtime modules in `shared/` (`credentials.mjs`, `inbox-wait.mjs`, `mcp-stdio.mjs`, `hook-runtime.mjs`; JS In-Process Integrations receive the three modules they import) and the canonical local workflow skill in `shared/skills/orrery-workflow/SKILL.md`. Hermes ships its own standard-library Python runtime and never receives JS copies, while receiving the language-neutral `orrery-workflow` skill; Devin Cloud keeps its own cloud-specific `orrery-workflow` skill. Each Integration carries verbatim copies because marketplaces install a single Harness directory standalone. Edit `shared/`, then sync every copy:
 
 ```sh
 pnpm sync:shared
@@ -314,7 +318,7 @@ The `Installed-package coverage` table records each dimension as `pass`, `packag
 
 ### Releasing
 
-Pushing a semver tag (`vX.Y.Z`) matching `package.json` and `packages/installer/package.json` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the Node 22, Python 3.12, and inbox-claim suites, publishes `@forge-orbit/orrery-integrations` to npmjs via OIDC Trusted Publishing with `--provenance`, and creates a GitHub Release with all ten `.tar.gz` archives and `SHA256SUMS`.
+Pushing a semver tag (`vX.Y.Z`) matching `package.json`, `packages/installer/package.json`, `harnesses/opencode/package.json`, and `harnesses/pi/package.json` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies the Node 22, Python 3.12, and inbox-claim suites, publishes `@forge-orbit/orrery-integrations` to npmjs via OIDC Trusted Publishing with `--provenance`, and creates a GitHub Release with all ten `.tar.gz` archives and `SHA256SUMS`.
 
 ## License
 

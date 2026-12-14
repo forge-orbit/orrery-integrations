@@ -23,6 +23,7 @@ import {
   IN_PROCESS_SHARED_MODULES,
   INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
+  SHARED_SKILL_RELATIVE_PATH,
   bridgeIntegrations,
   inProcessIntegrations,
   installerPackageExists,
@@ -170,6 +171,40 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
       displayBase: "packages/installer",
     });
   }
+  const skillParts = SHARED_SKILL_RELATIVE_PATH.split("/");
+  const canonicalSkill = await readFile(join(root, "shared", ...skillParts)).catch(() => null);
+  if (canonicalSkill !== null) {
+    const targets = [
+      ...[...new Set([...bridges, ...inProcess])].toSorted().map((id) => ({
+        path: join(root, "harnesses", id, ...skillParts),
+        display: `harnesses/${id}/${SHARED_SKILL_RELATIVE_PATH}`,
+      })),
+      ...(installer
+        ? [{
+          path: join(root, "packages", "installer", "src", "shared", ...skillParts),
+          display: `packages/installer/src/shared/${SHARED_SKILL_RELATIVE_PATH}`,
+        }]
+        : []),
+    ];
+    for (const target of targets) {
+      let bundled;
+      try {
+        bundled = await readFile(target.path);
+      } catch {
+        throw new Error(
+          `Bundled shared skill is missing: ${target.display}. `
+            + "Run `node scripts/sync-shared.mjs` before packaging.",
+        );
+      }
+      if (!bundled.equals(canonicalSkill)) {
+        throw new Error(
+          `Bundled shared skill drifted: ${target.display} `
+            + `does not match shared/${SHARED_SKILL_RELATIVE_PATH}. `
+            + "Run `node scripts/sync-shared.mjs` before packaging.",
+        );
+      }
+    }
+  }
   return {
     bridges,
     inProcess,
@@ -179,6 +214,7 @@ export async function assertSharedRuntimeParity({ root = ROOT } = {}) {
     modules: [...SHARED_MODULES],
     inProcessModules: [...IN_PROCESS_SHARED_MODULES],
     installerModules: [...INSTALLER_SHARED_MODULES],
+    skill: canonicalSkill !== null ? SHARED_SKILL_RELATIVE_PATH : null,
   };
 }
 

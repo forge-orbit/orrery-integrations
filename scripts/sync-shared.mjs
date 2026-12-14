@@ -1,17 +1,22 @@
-// Copy the canonical shared runtime modules verbatim into every Integration.
+// Copy the canonical shared runtime modules and workflow skill verbatim into
+// every Integration.
 //
-// Bridge Integrations receive all four zero-dependency modules in their
+// Bridge Integrations receive all four zero-dependency JS modules in their
 // standalone `scripts/` directory. JS In-Process Integrations receive the three
 // modules their native code imports in `src/shared/`. Python In-Process
-// Integrations keep their own standard-library runtime and are never synced.
-// Each `harnesses/<id>/`
-// directory is installed standalone on a user's machine, so it cannot import
-// `../../shared/...` at run time (ADR 0002 and ADR 0004). This script is the
-// single sync step; `npm test` enforces byte-for-byte parity afterwards.
+// Integrations keep their own standard-library runtime and never receive JS
+// copies. Every local Integration (Bridge and In-Process, including Python)
+// receives the canonical language-neutral `skills/orrery-workflow/SKILL.md`,
+// while Cloud MCP Integrations (such as `devin-cloud`) keep their own
+// cloud-specific skill.
+// Each `harnesses/<id>/` directory is installed standalone on a user's machine,
+// so it cannot import `../../shared/...` at run time (ADR 0002 and ADR 0004).
+// This script is the single sync step; `npm test` enforces byte-for-byte parity
+// afterwards.
 //
 // Zero dependencies. Usage: `node scripts/sync-shared.mjs` (or `pnpm sync:shared`).
 import { copyFile, mkdir, readdir, readFile } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Modules copied into every Bridge Integration's `scripts/` directory. */
@@ -35,6 +40,10 @@ export const IN_PROCESS_SHARED_MODULES = Object.freeze([
  * maintaining a second copy of any of them.
  */
 export const INSTALLER_SHARED_MODULES = IN_PROCESS_SHARED_MODULES;
+
+/** Canonical language-neutral workflow skill synced into every local Integration. */
+export const SHARED_SKILL_NAME = "orrery-workflow";
+export const SHARED_SKILL_RELATIVE_PATH = `skills/${SHARED_SKILL_NAME}/SKILL.md`;
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SHARED_DIR = join(ROOT, "shared");
@@ -147,9 +156,26 @@ async function copyModules({ rootDir, sharedDir, target, modules, written }) {
   }
 }
 
+async function sharedSkillExists(sharedDir) {
+  try {
+    await readFile(join(sharedDir, ...SHARED_SKILL_RELATIVE_PATH.split("/")));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyFileVerbatim({ rootDir, source, destination, written }) {
+  await mkdir(dirname(destination), { recursive: true });
+  await readFile(source); // fail loudly when the canonical source is missing
+  await copyFile(source, destination);
+  written.push(relative(rootDir, destination).split(sep).join("/"));
+}
+
 /**
- * Sync both runtime tiers. Pass `rootDir`, `sharedDir`, and `harnessesDir` to
- * exercise a disposable fixture tree instead of this repository.
+ * Sync both runtime tiers and the canonical workflow skill. Pass `rootDir`,
+ * `sharedDir`, and `harnessesDir` to exercise a disposable fixture tree instead
+ * of this repository.
  *
  * @param {{ rootDir?: string, sharedDir?: string, harnessesDir?: string }} [options]
  */
@@ -159,7 +185,10 @@ export async function syncShared({
   harnessesDir = join(rootDir, "harnesses"),
 } = {}) {
   const written = [];
-  for (const id of await bridgeIntegrations(harnessesDir)) {
+  const bridges = await bridgeIntegrations(harnessesDir);
+  const jsInProcess = await jsInProcessIntegrations(harnessesDir);
+  const allInProcess = await inProcessIntegrations(harnessesDir);
+  for (const id of bridges) {
     await copyModules({
       rootDir,
       sharedDir,
@@ -168,7 +197,7 @@ export async function syncShared({
       written,
     });
   }
-  for (const id of await jsInProcessIntegrations(harnessesDir)) {
+  for (const id of jsInProcess) {
     await copyModules({
       rootDir,
       sharedDir,
@@ -186,6 +215,32 @@ export async function syncShared({
       written,
     });
   }
+  if (await sharedSkillExists(sharedDir)) {
+    const skillSource = join(sharedDir, ...SHARED_SKILL_RELATIVE_PATH.split("/"));
+    for (const id of [...new Set([...bridges, ...allInProcess])].toSorted()) {
+      await copyFileVerbatim({
+        rootDir,
+        source: skillSource,
+        destination: join(harnessesDir, id, ...SHARED_SKILL_RELATIVE_PATH.split("/")),
+        written,
+      });
+    }
+    if (await installerPackageExists(rootDir)) {
+      await copyFileVerbatim({
+        rootDir,
+        source: skillSource,
+        destination: join(
+          rootDir,
+          "packages",
+          "installer",
+          "src",
+          "shared",
+          ...SHARED_SKILL_RELATIVE_PATH.split("/"),
+        ),
+        written,
+      });
+    }
+  }
   return written;
 }
 
@@ -198,12 +253,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   for (const path of written) console.log(`synced ${path}`);
   console.log(
     `${written.length} files synced across ${bridges.length} Bridge Integrations`
-      + ` and ${jsInProcess.length} JS In-Process Integrations`
+      + ` and ${jsInProcess.length + pythonInProcess.length} In-Process Integrations`
       + `${installer ? " plus the installer CLI" : ""}.`,
   );
   if (pythonInProcess.length > 0) {
     console.log(
-      `Python In-Process Integrations keep their own stdlib runtime: ${pythonInProcess.join(", ")}.`,
+      `Python In-Process Integrations keep their own stdlib runtime (no JS copies): ${pythonInProcess.join(", ")}.`,
     );
   }
 }

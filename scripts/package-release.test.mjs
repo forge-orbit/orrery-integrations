@@ -21,6 +21,7 @@ import {
   IN_PROCESS_SHARED_MODULES,
   INSTALLER_SHARED_MODULES,
   SHARED_MODULES,
+  SHARED_SKILL_RELATIVE_PATH,
   inProcessIntegrations,
   jsInProcessIntegrations,
   pythonInProcessIntegrations,
@@ -55,7 +56,7 @@ const IN_PROCESS_INTEGRATIONS = {
       "@earendil-works/pi-coding-agent": "*",
       typebox: "*",
     },
-    pi: { extensions: ["./src/index.mjs"] },
+    pi: { extensions: ["./src/index.mjs"], skills: ["./skills"] },
   },
 };
 const PYTHON_IN_PROCESS_INTEGRATIONS = ["hermes"];
@@ -658,6 +659,22 @@ test("release packaging stages, archives, and runs every Integration outside the
     }
   });
 
+  await t.test("stages and archives the orrery-workflow skill in every Integration bundle", async () => {
+    for (const id of ALL_INTEGRATIONS) {
+      const bundleDir = join(outDir, "bundles", id);
+      assert.ok(
+        existsSync(join(bundleDir, SHARED_SKILL_RELATIVE_PATH)),
+        `${id} bundle is missing ${SHARED_SKILL_RELATIVE_PATH}`,
+      );
+      const archive = release.archives.find((entry) => entry.id === id);
+      const entries = parseTar(gunzipSync(await readFile(archive.path))).map(({ path }) => path);
+      assert.ok(
+        entries.includes(SHARED_SKILL_RELATIVE_PATH),
+        `${id} archive is missing ${SHARED_SKILL_RELATIVE_PATH}`,
+      );
+    }
+  });
+
   await t.test("produces deterministic archives across two runs", async () => {
     const secondOut = await mkdtemp(join(tmpdir(), "orrery-release-second-"));
     t.after(() => rm(secondOut, { recursive: true, force: true }));
@@ -752,6 +769,38 @@ test("the packager refuses a drifted bundled shared runtime before staging", asy
     /drifted|shared runtime/i,
   );
   assert.equal(existsSync(outDir), false, "the packager must not create an output directory on drift");
+});
+
+test("the packager syncs and enforces parity on the canonical shared skill", async (t) => {
+  const root = await writeFixtureRepo(t);
+  const skillParts = SHARED_SKILL_RELATIVE_PATH.split("/");
+  const canonicalSkillPath = join(root, "shared", ...skillParts);
+  await mkdir(dirname(canonicalSkillPath), { recursive: true });
+  await writeFile(canonicalSkillPath, "---\nname: orrery-workflow\ndescription: canonical\n---\nBody\n");
+
+  const outDir = await absentOutput(t, "orrery-release-skill-drift-out-");
+  await assert.rejects(
+    packageRelease({ root, outDir }),
+    /shared skill is missing/i,
+  );
+  assert.equal(existsSync(outDir), false);
+
+  const written = await syncShared({ rootDir: root });
+  assert.ok(written.includes(`harnesses/fixture/${SHARED_SKILL_RELATIVE_PATH}`));
+  const okOut = await absentOutput(t, "orrery-release-skill-ok-out-");
+  const release = await packageRelease({ root, outDir: okOut });
+  assert.equal(release.integrations.length, 1);
+
+  await writeFile(
+    join(root, "harnesses", "fixture", ...skillParts),
+    "---\nname: orrery-workflow\ndescription: drifted\n---\nStale\n",
+  );
+  const driftedOut = await absentOutput(t, "orrery-release-skill-drifted-out-");
+  await assert.rejects(
+    packageRelease({ root, outDir: driftedOut }),
+    /shared skill drifted/i,
+  );
+  assert.equal(existsSync(driftedOut), false);
 });
 
 test("excluded files and directories never reach a fixture bundle or archive", async (t) => {

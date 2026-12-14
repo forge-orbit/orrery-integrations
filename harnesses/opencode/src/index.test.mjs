@@ -16,6 +16,8 @@ import defaultPlugin, {
   MCP_PROTOCOL_DEFAULT,
   OrreryMcpError,
   SCHEMA,
+  SKILL_NAME,
+  SKILL_PATH,
   buildEventReport,
   buildMcpServer,
   buildWaitTool,
@@ -23,7 +25,9 @@ import defaultPlugin, {
   createOrreryPlugin,
   defineWithHost,
   formatModel,
+  loadBundledSkill,
   mcpProtocol,
+  parseSkillMarkdown,
   resolvePluginCredentials,
   sameLocation,
   sessionMetadata,
@@ -1112,4 +1116,49 @@ test("the native wait tool redacts credential-shaped failures and transport erro
       return true;
     },
   );
+});
+
+test("setup registers the bundled orrery-workflow skill via ctx.skill.transform", async () => {
+  const loaded = await loadBundledSkill();
+  assert.equal(loaded.id, SKILL_NAME);
+  assert.equal(loaded.name, SKILL_NAME);
+  assert.equal(loaded.autoinvoke, true);
+  assert.equal(loaded.path, SKILL_PATH);
+  assert.ok(loaded.description && loaded.description.length > 0);
+  assert.ok(!loaded.content.startsWith("---"), "skill content must omit YAML frontmatter");
+  assert.ok(loaded.content.includes("orrery_wait_for_input"));
+
+  const registered = new Map();
+  const stream = createEventStream();
+  const { context } = createContext({ stream, location: LOCATION_A });
+  context.skill = {
+    async transform(callback) {
+      callback({
+        get: (id) => registered.get(id),
+        add: (skill) => registered.set(skill.id, skill),
+      });
+    },
+  };
+
+  const plugin = createOrreryPlugin({ env: {}, platform: PLATFORM });
+  const cleanup = await plugin.setup(context);
+  const skill = registered.get(SKILL_NAME);
+  assert.ok(skill, "orrery-workflow skill must be registered");
+  assert.equal(skill.path, SKILL_PATH);
+  assert.equal(skill.autoinvoke, true);
+  assert.ok(skill.content.includes("claim_issue"));
+  await cleanup();
+
+  // Existing skill with the same id is preserved rather than overwritten.
+  const custom = { id: SKILL_NAME, name: SKILL_NAME, path: "/custom/SKILL.md", content: "custom" };
+  registered.set(SKILL_NAME, custom);
+  const cleanupAgain = await plugin.setup(context);
+  assert.equal(registered.get(SKILL_NAME), custom);
+  await cleanupAgain();
+
+  // parseSkillMarkdown falls back cleanly when frontmatter is absent.
+  const bare = parseSkillMarkdown("# Plain body\n", "/tmp/SKILL.md");
+  assert.equal(bare.id, SKILL_NAME);
+  assert.equal(bare.description, undefined);
+  assert.equal(bare.content, "# Plain body");
 });

@@ -15,6 +15,7 @@ import {
   installHarnesses,
   uninstallHarnesses,
 } from "./harnesses.mjs";
+import { installSkills, removeSkills } from "./skills-store.mjs";
 import { runInteractiveInstaller } from "./tui.mjs";
 import { PACKAGE_VERSION } from "./version.mjs";
 import { verifyMcpConnectivity } from "./verify-mcp.mjs";
@@ -290,7 +291,58 @@ async function handleConfigUpdate({
   return summary.ok ? 0 : 1;
 }
 
-function printRemoveHuman({ summary, stdout }) {
+function printSkillsHuman(skills, stdout, stderr) {
+  if (!skills || skills.skipped) return;
+  if (!skills.ok) {
+    writeLine(stderr, `Skills failed: ${skills.message}`);
+    return;
+  }
+  if (skills.canonicalFile) {
+    writeLine(
+      stdout,
+      skills.dryRun
+        ? `Skills (dry run): would install ${skills.canonicalFile}`
+        : `Skills: installed ${skills.canonicalFile}`,
+    );
+  }
+  for (const link of skills.links ?? []) {
+    if (link.action === "skipped") {
+      writeLine(stderr, `warning: ${link.warning}`);
+      continue;
+    }
+    const verb = link.action === "would-symlink"
+      ? "would symlink"
+      : link.action === "unchanged"
+        ? "already linked"
+        : link.action;
+    writeLine(stdout, `  ${verb} ${link.path} -> ${link.target}`);
+  }
+}
+
+function printRemovedSkillsHuman(skills, stdout, stderr) {
+  if (!skills || skills.skipped) return;
+  if (!skills.ok) {
+    writeLine(stderr, `Skills cleanup failed: ${skills.message}`);
+    return;
+  }
+  const visibleLinks = (skills.links ?? []).filter((link) => link.action !== "skipped");
+  const skippedLinks = (skills.links ?? []).filter((link) => link.action === "skipped");
+  for (const link of skippedLinks) writeLine(stderr, `warning: ${link.warning}`);
+  if (visibleLinks.length === 0 && skills.canonicalAction !== "removed" && skills.canonicalAction !== "would-remove") {
+    return;
+  }
+  writeLine(stdout, "Skills:");
+  for (const link of visibleLinks) {
+    const verb = link.action === "would-remove" ? "would remove symlink" : "removed symlink";
+    writeLine(stdout, `  ${verb} ${link.path}`);
+  }
+  if (skills.canonicalAction === "removed" || skills.canonicalAction === "would-remove") {
+    const verb = skills.canonicalAction === "would-remove" ? "would remove" : "removed";
+    writeLine(stdout, `  ${verb} ${skills.canonicalDir}`);
+  }
+}
+
+function printRemoveHuman({ summary, stdout, stderr }) {
   writeLine(
     stdout,
     summary.dryRun
@@ -306,6 +358,7 @@ function printRemoveHuman({ summary, stdout }) {
     }
     for (const step of result.steps ?? []) writeLine(stdout, `  - ${step}`);
   }
+  printRemovedSkillsHuman(summary.skills, stdout, stderr);
   writeLine(stdout, "");
   writeLine(stdout, "Credentials in config.json were left unchanged.");
 }
@@ -331,6 +384,7 @@ function printInstallHuman({ summary, prepared, stdout, stderr }) {
       for (const note of result.notes) writeLine(stdout, `  - ${note}`);
     }
   }
+  printSkillsHuman(summary.skills, stdout, stderr);
   writeLine(stdout, "");
   printVerificationHuman(summary.verification, stdout, stderr);
 }
@@ -500,23 +554,44 @@ export async function runCli(argv = [], overrides = {}) {
         }
       },
     });
+    const removedIds = results.filter((result) => result.ok).map((result) => result.id);
+    let skills;
+    try {
+      skills = await (overrides.removeSkills ?? removeSkills)({
+        harnesses: removedIds,
+        env,
+        platform,
+        dryRun: options.dryRun,
+        fs,
+      });
+    } catch (error) {
+      skills = {
+        ok: false,
+        skipped: false,
+        dryRun: options.dryRun,
+        message: redact(error?.message ?? "Skill cleanup failed."),
+        links: [],
+        warnings: [],
+      };
+    }
     const failures = results.filter((result) => !result.ok);
     const summary = {
-      ok: failures.length === 0,
+      ok: failures.length === 0 && skills.ok,
       command: "remove",
       version: VERSION,
       dryRun: options.dryRun,
       selected,
-      removed: results.filter((result) => result.ok).map((result) => result.id),
+      removed: removedIds,
       results: results.map((result) => {
         const { plan, ...rest } = result;
         return { ...rest, plan };
       }),
+      skills,
     };
     if (options.json) {
       stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     } else {
-      printRemoveHuman({ summary, stdout });
+      printRemoveHuman({ summary, stdout, stderr });
     }
     return summary.ok ? 0 : 1;
   }
@@ -594,6 +669,28 @@ export async function runCli(argv = [], overrides = {}) {
     },
   });
 
+  const installedIds = results.filter((result) => result.ok).map((result) => result.id);
+  let skills;
+  try {
+    skills = await (overrides.installSkills ?? installSkills)({
+      harnesses: installedIds,
+      env,
+      platform,
+      dryRun: options.dryRun,
+      fs,
+    });
+  } catch (error) {
+    skills = {
+      ok: false,
+      skipped: false,
+      dryRun: options.dryRun,
+      message: redact(error?.message ?? "Skill installation failed."),
+      links: [],
+      writes: [],
+      warnings: [],
+    };
+  }
+
   const verification = await verifyResult({
     options,
     credentials: prepared.credentials,
@@ -602,15 +699,16 @@ export async function runCli(argv = [], overrides = {}) {
 
   const failures = results.filter((result) => !result.ok);
   const summary = {
-    ok: failures.length === 0 && (verification.ok || verification.skipped === true),
+    ok: failures.length === 0 && skills.ok && (verification.ok || verification.skipped === true),
     version: VERSION,
     dryRun: options.dryRun,
     selected,
-    installed: results.filter((result) => result.ok).map((result) => result.id),
+    installed: installedIds,
     results: results.map((result) => {
       const { plan, ...rest } = result;
       return { ...rest, plan };
     }),
+    skills,
     credentials: {
       source: prepared.source,
       url: prepared.credentials.url instanceof URL

@@ -1,8 +1,10 @@
 # `@forge-orbit/orrery-integrations`
 
 Interactive installer for Orrery Integrations. It detects installed Harnesses,
-installs the selected Orrery Integration through each Harness's native CLI, writes
-an ADR 0001 Credential Source, and verifies `/mcp` connectivity.
+installs the selected Orrery Integration through each Harness's native CLI,
+installs the canonical `orrery-workflow` skill to `~/.agents/skills/orrery-workflow`
+with symlinks in each selected Harness's skills directory, writes an ADR 0001
+Credential Source, and verifies `/mcp` connectivity.
 
 The installer is the only package in this repository with a runtime dependency
 (`@clack/prompts`). Every installed Integration remains zero-dependency on
@@ -122,6 +124,30 @@ Cursor has no supported non-interactive plugin install, so the installer
 surfaces the exact Marketplace steps instead of editing Cursor internals.
 OpenCode's local directory install uses the documented `opencode.json`
 `plugins` entry rather than a CLI form it does not support.
+
+## Workflow skill symlinks
+
+When installing local Harnesses, the installer writes the canonical
+`orrery-workflow` skill to `~/.agents/skills/orrery-workflow/SKILL.md`
+(`%USERPROFILE%\.agents\skills\orrery-workflow\SKILL.md` on Windows) and
+creates a symlink (relative symlink on POSIX, directory junction on Windows) in
+each installed Harness's global skills folder:
+
+| Harness | Symlink path |
+| --- | --- |
+| Claude Code | `~/.claude/skills/orrery-workflow` (or `$CLAUDE_CONFIG_DIR/skills/orrery-workflow`) |
+| Codex CLI | `~/.codex/skills/orrery-workflow` (or `$CODEX_HOME/skills/orrery-workflow`) |
+| Cursor | `~/.cursor/skills/orrery-workflow` |
+| Devin | `~/.config/devin/skills/orrery-workflow` (`%APPDATA%\devin\skills\orrery-workflow` on Windows) |
+| Gemini CLI | `~/.gemini/skills/orrery-workflow` |
+| Antigravity | `~/.gemini/config/skills/orrery-workflow` |
+| Pi | `~/.pi/agent/skills/orrery-workflow` (or `$PI_CODING_AGENT_DIR/skills/orrery-workflow`) |
+| OpenCode V2 | `~/.config/opencode/skills/orrery-workflow` (`%APPDATA%\opencode\skills\orrery-workflow` on Windows) |
+| Hermes | `~/.hermes/skills/orrery-workflow` (or `$HERMES_HOME/skills/orrery-workflow`) |
+
+Existing non-symlink skill directories are left untouched with a warning. Running
+`remove` deletes only Orrery-owned symlinks and cleans up
+`~/.agents/skills/orrery-workflow` once no Harness symlinks remain.
 
 ## How it fits the monorepo
 

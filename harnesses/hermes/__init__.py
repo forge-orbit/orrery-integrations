@@ -17,7 +17,8 @@ Python 3.10+ standard library only.
 from __future__ import annotations
 
 import importlib.metadata
-from typing import Optional
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 from .credentials import CredentialError, redact, resolve_credentials
 from .hooks import (
@@ -39,6 +40,8 @@ from .wait_tool import (
 )
 
 SETUP_COMMAND = "orrery"
+SKILL_NAME = "orrery-workflow"
+SKILL_PATH = Path(__file__).resolve().parent / "skills" / SKILL_NAME / "SKILL.md"
 
 __all__ = [
     "HARNESS",
@@ -46,12 +49,31 @@ __all__ = [
     "HOOK_PATH",
     "HOOK_SCHEMA",
     "SETUP_COMMAND",
+    "SKILL_NAME",
+    "SKILL_PATH",
     "WAIT_TOOL_SCHEMA",
     "__version__",
     "register",
 ]
 
-SETUP_COMMAND = "orrery"
+
+def _parse_skill_frontmatter(path: Path) -> Tuple[str, Dict[str, str]]:
+    """Parse minimal flat YAML frontmatter from a bundled SKILL.md."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    frontmatter: Dict[str, str] = {}
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                frontmatter[key] = value
+    return frontmatter.get("description", ""), frontmatter
 
 
 def _harness_version() -> Optional[str]:
@@ -89,6 +111,15 @@ def register(ctx: object, reporter: Optional[HookReporter] = None) -> None:
             name=SETUP_COMMAND,
             help="Configure Orrery for Hermes",
             setup_fn=register_cli,
+        )
+
+    if hasattr(ctx, "register_skill") and SKILL_PATH.is_file():
+        description, frontmatter = _parse_skill_frontmatter(SKILL_PATH)
+        ctx.register_skill(
+            name=SKILL_NAME,
+            path=SKILL_PATH,
+            description=description,
+            frontmatter=frontmatter,
         )
 
 

@@ -20,6 +20,7 @@ import {
   installHarnesses,
   uninstallHarnesses,
 } from "./harnesses.mjs";
+import { installSkills, removeSkills } from "./skills-store.mjs";
 import { verifyMcpConnectivity } from "./verify-mcp.mjs";
 
 /** Sentinel returned by the readline fallback when the user cancels. */
@@ -315,7 +316,17 @@ function describePlan(plan) {
   return plan.commands.map((planned) => `$ ${planned.display}`).join("\n");
 }
 
-async function runInteractiveRemove({ activeUi, context, detections, detectedIds, options, status }) {
+async function runInteractiveRemove({
+  activeUi,
+  context,
+  detections,
+  detectedIds,
+  options,
+  status,
+  env,
+  platform,
+  removeSkillsImpl,
+}) {
   const chosen = await activeUi.selectHarnesses({
     message: "Which Harnesses should have the Orrery Integration removed?",
     options: detections.map((entry) => ({
@@ -381,8 +392,33 @@ async function runInteractiveRemove({ activeUi, context, detections, detectedIds
       }
     },
   });
+  const removedIds = results.filter((result) => result.ok).map((result) => result.id);
+  let skills;
+  try {
+    skills = await removeSkillsImpl({
+      harnesses: removedIds,
+      env,
+      platform,
+      dryRun: options.dryRun === true,
+    });
+  } catch (error) {
+    skills = {
+      ok: false,
+      skipped: false,
+      dryRun: options.dryRun === true,
+      message: redact(error?.message ?? "Skill cleanup failed."),
+      links: [],
+      warnings: [],
+    };
+  }
+  if (!skills.skipped) {
+    if (!skills.ok) activeUi.log.error(redact(skills.message));
+    else {
+      for (const warning of skills.warnings ?? []) activeUi.log.warn(redact(warning));
+    }
+  }
   const failures = results.filter((result) => !result.ok);
-  const ok = failures.length === 0;
+  const ok = failures.length === 0 && skills.ok;
   activeUi.log.info("Credentials in config.json were left unchanged.");
   activeUi.outro(
     ok
@@ -395,6 +431,7 @@ async function runInteractiveRemove({ activeUi, context, detections, detectedIds
     action: "remove",
     selected: selectedIds,
     results,
+    skills,
     credentials: null,
     credentialWrite: null,
     verification: null,
@@ -606,6 +643,8 @@ export async function runInteractiveInstaller({
   inspect = inspectExistingCredentials,
   writeCredentials = writeConfigCredentials,
   verifyConnectivity = verifyMcpConnectivity,
+  installSkillsImpl = installSkills,
+  removeSkillsImpl = removeSkills,
 } = {}) {
   const activeUi = ui ?? await createPromptUi({ input, output });
   const targetConfigFile = configFile ?? options.configFile ?? null;
@@ -644,7 +683,17 @@ export async function runInteractiveInstaller({
     }
 
     if (action === "remove") {
-      return await runInteractiveRemove({ activeUi, context, detections, detectedIds, options, status });
+      return await runInteractiveRemove({
+        activeUi,
+        context,
+        detections,
+        detectedIds,
+        options,
+        status,
+        env,
+        platform,
+        removeSkillsImpl,
+      });
     }
     if (action === "config") {
       return await runInteractiveConfig({
@@ -844,6 +893,43 @@ export async function runInteractiveInstaller({
       },
     });
 
+    const installedIds = results.filter((result) => result.ok).map((result) => result.id);
+    let skills;
+    try {
+      skills = await installSkillsImpl({
+        harnesses: installedIds,
+        env,
+        platform,
+        dryRun: options.dryRun === true,
+      });
+    } catch (error) {
+      skills = {
+        ok: false,
+        skipped: false,
+        dryRun: options.dryRun === true,
+        message: redact(error?.message ?? "Skill installation failed."),
+        links: [],
+        writes: [],
+        warnings: [],
+      };
+    }
+    if (!skills.skipped) {
+      if (!skills.ok) {
+        activeUi.log.error(redact(skills.message));
+      } else {
+        const lines = [
+          skills.dryRun
+            ? `Would install ${skills.canonicalFile}`
+            : `Installed ${skills.canonicalFile}`,
+          ...(skills.links ?? [])
+            .filter((link) => link.action !== "skipped")
+            .map((link) => `${link.action === "would-symlink" ? "Would symlink" : "Symlinked"} ${link.path} -> ${link.target}`),
+        ];
+        activeUi.note(redact(lines.join("\n")), skills.dryRun ? "Skills dry run" : "Skills");
+        for (const warning of skills.warnings ?? []) activeUi.log.warn(redact(warning));
+      }
+    }
+
     let verification = null;
     if (options.dryRun) {
       activeUi.log.info("Dry run: /mcp verification was skipped.");
@@ -874,7 +960,7 @@ export async function runInteractiveInstaller({
     }
 
     const failures = results.filter((result) => !result.ok);
-    const ok = failures.length === 0 && (verification === null || verification.ok);
+    const ok = failures.length === 0 && skills.ok && (verification === null || verification.ok);
     const credentialSummary = credentials === null
       ? null
       : {
@@ -894,6 +980,7 @@ export async function runInteractiveInstaller({
       cancelled: false,
       selected: selectedIds,
       results,
+      skills,
       credentials: credentialSummary,
       credentialWrite: credentialWrite === null
         ? null

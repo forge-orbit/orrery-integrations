@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
-  mkdir, mkdtemp, readFile, rm, stat, writeFile,
+  lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -24,6 +24,15 @@ import {
   resolveBundleDir,
 } from "./harnesses.mjs";
 import { verifyMcpConnectivity } from "./verify-mcp.mjs";
+import {
+  BUNDLED_SKILL_FILE,
+  SKILL_HARNESS_IDS,
+  SKILL_NAME,
+  canonicalSkillDir,
+  harnessSkillDir,
+  installSkills,
+  removeSkills,
+} from "./skills-store.mjs";
 import { runCli } from "./cli.mjs";
 import { CANCEL, runInteractiveInstaller } from "./tui.mjs";
 import { resolveCredentials } from "./shared/credentials.mjs";
@@ -1383,5 +1392,248 @@ test("subcommands add, remove, set-url, and config streamline ongoing management
     assert.equal(removeSummary.ok, true);
     assert.equal(removeSummary.action, "remove");
     assert.deepEqual(runs, [["hermes", "plugins", "remove", "orrery"]]);
+  });
+});
+
+test("installer writes orrery-workflow into ~/.agents/skills and symlinks each Harness skills folder", async (t) => {
+  const canonicalSource = await readFile(BUNDLED_SKILL_FILE, "utf8");
+
+  await t.test("installs canonical skill and relative POSIX symlinks for all nine local Harnesses", async () => {
+    const home = await tempDir(t, "orrery-skills-all-");
+    const env = { HOME: home };
+    const result = await installSkills({
+      harnesses: [...SKILL_HARNESS_IDS, "devin-cloud"],
+      env,
+      platform: "linux",
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, false);
+    const expectedCanonicalDir = join(home, ".agents", "skills", SKILL_NAME);
+    const expectedCanonicalFile = join(expectedCanonicalDir, "SKILL.md");
+    assert.equal(result.canonicalDir, expectedCanonicalDir);
+    assert.equal(result.canonicalFile, expectedCanonicalFile);
+    assert.equal(await readFile(expectedCanonicalFile, "utf8"), canonicalSource);
+
+    const expectedDirs = {
+      "claude-code": join(home, ".claude", "skills", SKILL_NAME),
+      codex: join(home, ".codex", "skills", SKILL_NAME),
+      cursor: join(home, ".cursor", "skills", SKILL_NAME),
+      devin: join(home, ".config", "devin", "skills", SKILL_NAME),
+      "gemini-cli": join(home, ".gemini", "skills", SKILL_NAME),
+      antigravity: join(home, ".gemini", "config", "skills", SKILL_NAME),
+      pi: join(home, ".pi", "agent", "skills", SKILL_NAME),
+      opencode: join(home, ".config", "opencode", "skills", SKILL_NAME),
+      hermes: join(home, ".hermes", "skills", SKILL_NAME),
+    };
+    assert.equal(harnessSkillDir("devin-cloud", { env, platform: "linux" }), null);
+    assert.equal(result.links.length, SKILL_HARNESS_IDS.length);
+
+    for (const [id, linkPath] of Object.entries(expectedDirs)) {
+      const entry = result.links.find((item) => item.harness === id);
+      assert.ok(entry, `missing link record for ${id}`);
+      assert.equal(entry.action, "symlinked");
+      assert.equal(entry.path, linkPath);
+      const stats = await lstat(linkPath);
+      assert.equal(stats.isSymbolicLink(), true, `${id} skill path must be a symlink`);
+      const target = await readlink(linkPath);
+      assert.equal(target.startsWith(".."), true, `${id} POSIX symlink should be relative, got ${target}`);
+      assert.equal(await readFile(join(linkPath, "SKILL.md"), "utf8"), canonicalSource);
+    }
+
+    // Re-running is idempotent and leaves existing matching symlinks unchanged.
+    const repeat = await installSkills({
+      harnesses: ["claude-code", "pi"],
+      env,
+      platform: "linux",
+    });
+    assert.deepEqual(
+      repeat.links.map((item) => item.action),
+      ["unchanged", "unchanged"],
+    );
+  });
+
+  await t.test("relinks stale symlinks, preserves non-symlink directories, and honors Windows junctions", async () => {
+    const home = await tempDir(t, "orrery-skills-edge-");
+    const env = { HOME: home };
+
+    // Stale symlink in ~/.claude/skills/orrery-workflow gets relinked.
+    const claudeSkills = join(home, ".claude", "skills");
+    await mkdir(claudeSkills, { recursive: true });
+    await symlink("/nonexistent/old-skill", join(claudeSkills, SKILL_NAME));
+
+    // Real user directory in ~/.cursor/skills/orrery-workflow is left untouched.
+    const cursorCustomDir = join(home, ".cursor", "skills", SKILL_NAME);
+    await mkdir(cursorCustomDir, { recursive: true });
+    await writeFile(join(cursorCustomDir, "SKILL.md"), "custom user skill\n");
+
+    const result = await installSkills({
+      harnesses: ["claude-code", "cursor"],
+      env,
+      platform: "linux",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.links.find((item) => item.harness === "claude-code")?.action, "relinked");
+    assert.equal(result.links.find((item) => item.harness === "cursor")?.action, "skipped");
+    assert.equal(result.warnings.length, 1);
+    assert.equal(await readFile(join(cursorCustomDir, "SKILL.md"), "utf8"), "custom user skill\n");
+    assert.equal(await readFile(join(claudeSkills, SKILL_NAME, "SKILL.md"), "utf8"), canonicalSource);
+
+    // Windows uses %USERPROFILE%\.agents\skills and directory junctions.
+    const winEnv = {
+      USERPROFILE: "C:\\Users\\Alice",
+      APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+    };
+    const calls = [];
+    const winResult = await installSkills({
+      harnesses: ["claude-code", "opencode"],
+      env: winEnv,
+      platform: "win32",
+      fs: {
+        async readFile() {
+          return canonicalSource;
+        },
+        async mkdir(path) {
+          calls.push(["mkdir", path]);
+        },
+        async writeFile(path) {
+          calls.push(["writeFile", path]);
+        },
+        async lstat() {
+          const error = new Error("ENOENT");
+          error.code = "ENOENT";
+          throw error;
+        },
+        async symlink(target, path, type) {
+          calls.push(["symlink", target, path, type]);
+        },
+      },
+    });
+    assert.equal(winResult.ok, true);
+    assert.equal(
+      canonicalSkillDir({ env: winEnv, platform: "win32" }),
+      "C:\\Users\\Alice\\.agents\\skills\\orrery-workflow",
+    );
+    assert.deepEqual(
+      calls.filter(([op]) => op === "symlink"),
+      [
+        [
+          "symlink",
+          "C:\\Users\\Alice\\.agents\\skills\\orrery-workflow",
+          "C:\\Users\\Alice\\.claude\\skills\\orrery-workflow",
+          "junction",
+        ],
+        [
+          "symlink",
+          "C:\\Users\\Alice\\.agents\\skills\\orrery-workflow",
+          "C:\\Users\\Alice\\AppData\\Roaming\\opencode\\skills\\orrery-workflow",
+          "junction",
+        ],
+      ],
+    );
+  });
+
+  await t.test("CLI install and remove manage ~/.agents/skills and Harness symlinks cleanly", async () => {
+    const home = await tempDir(t, "orrery-skills-cli-");
+    const configFile = join(home, "config.json");
+    const env = { HOME: home, ORRERY_TEST_KEY: "orr_ak_skill_cli_secret" };
+
+    // Dry-run plans canonical write and symlinks without touching disk.
+    const dryOut = collector();
+    const dryErr = collector();
+    const dryCode = await runCli(
+      [
+        "--harness", "claude-code,codex",
+        "--url", "https://orrery.example.com",
+        "--key-env", "ORRERY_TEST_KEY",
+        "--config-file", configFile,
+        "--dry-run",
+        "--no-verify",
+        "--json",
+      ],
+      {
+        env,
+        platform: "linux",
+        stdout: dryOut.stream,
+        stderr: dryErr.stream,
+        which: async () => "/fake/bin/cli",
+        runCommand: async () => ({ code: 0 }),
+      },
+    );
+    assert.equal(dryCode, 0, dryErr.text());
+    const dryPayload = JSON.parse(dryOut.text());
+    assert.equal(dryPayload.skills.dryRun, true);
+    assert.equal(dryPayload.skills.links.length, 2);
+    assert.equal(existsSync(join(home, ".agents")), false);
+    assert.equal(existsSync(join(home, ".claude")), false);
+    assert.equal(existsSync(join(home, ".codex")), false);
+
+    // Real install writes ~/.agents/skills/orrery-workflow and symlinks both Harnesses.
+    const addOut = collector();
+    const addErr = collector();
+    const addCode = await runCli(
+      [
+        "--harness", "claude-code,codex",
+        "--url", "https://orrery.example.com",
+        "--key-env", "ORRERY_TEST_KEY",
+        "--config-file", configFile,
+        "--no-verify",
+        "--json",
+      ],
+      {
+        env,
+        platform: "linux",
+        stdout: addOut.stream,
+        stderr: addErr.stream,
+        which: async () => "/fake/bin/cli",
+        runCommand: async () => ({ code: 0 }),
+      },
+    );
+    assert.equal(addCode, 0, addErr.text());
+    const addPayload = JSON.parse(addOut.text());
+    assert.equal(addPayload.skills.ok, true);
+    assert.equal(existsSync(join(home, ".agents", "skills", SKILL_NAME, "SKILL.md")), true);
+    assert.equal((await lstat(join(home, ".claude", "skills", SKILL_NAME))).isSymbolicLink(), true);
+    assert.equal((await lstat(join(home, ".codex", "skills", SKILL_NAME))).isSymbolicLink(), true);
+
+    // Removing claude-code removes only ~/.claude symlink and keeps ~/.agents/skills for codex.
+    const remOneOut = collector();
+    const remOneErr = collector();
+    const remOneCode = await runCli(
+      ["remove", "claude-code", "--json"],
+      {
+        env,
+        platform: "linux",
+        stdout: remOneOut.stream,
+        stderr: remOneErr.stream,
+        which: async () => "/fake/bin/cli",
+        runCommand: async () => ({ code: 0 }),
+      },
+    );
+    assert.equal(remOneCode, 0, remOneErr.text());
+    const remOnePayload = JSON.parse(remOneOut.text());
+    assert.equal(remOnePayload.skills.canonicalAction, "kept");
+    assert.equal(existsSync(join(home, ".claude", "skills", SKILL_NAME)), false);
+    assert.equal(existsSync(join(home, ".agents", "skills", SKILL_NAME, "SKILL.md")), true);
+
+    // Removing the last Harness (codex) cleans up ~/.codex symlink AND ~/.agents/skills/orrery-workflow.
+    const remTwoOut = collector();
+    const remTwoErr = collector();
+    const remTwoCode = await runCli(
+      ["remove", "codex", "--json"],
+      {
+        env,
+        platform: "linux",
+        stdout: remTwoOut.stream,
+        stderr: remTwoErr.stream,
+        which: async () => "/fake/bin/cli",
+        runCommand: async () => ({ code: 0 }),
+      },
+    );
+    assert.equal(remTwoCode, 0, remTwoErr.text());
+    const remTwoPayload = JSON.parse(remTwoOut.text());
+    assert.equal(remTwoPayload.skills.canonicalAction, "removed");
+    assert.equal(existsSync(join(home, ".codex", "skills", SKILL_NAME)), false);
+    assert.equal(existsSync(join(home, ".agents", "skills", SKILL_NAME)), false);
   });
 });

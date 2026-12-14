@@ -61,7 +61,8 @@ The manifest never sets `trust: true`; Gemini CLI rejects that option in extensi
 - **Clean JSON stdout**: every hook declares `--stdout=empty-json`, so it prints exactly `{}` on exit `0` — including on empty or malformed stdin, an unreachable Orrery, or an unconfigured machine. Gemini CLI parses hook stdout as JSON and rejects plain text.
 - **Orrery MCP** (`gemini-extension.json` -> `mcpServers.orrery`) runs the bundled Node.js transport with a 600,000 ms request timeout, so long `orrery_wait_for_input` waits fit inside Gemini CLI's budget. The transport accepts an inline API key, a key file, or the local `config.json`; hooks receive the same four canonical settings variables.
 - **Inbox replies** use `orrery_wait_for_input` to wait inside the running harness after `ask_for_input`. The tool checks for the answer and renews the matching lease when needed.
-- **Shared runtime** (`scripts/credentials.mjs`, `scripts/mcp-stdio.mjs`, `scripts/hook-runtime.mjs`): synced verbatim from the repository's `shared/` directory and verified byte-for-byte by `pnpm test`.
+- **Workflow skill** (`skills/orrery-workflow/SKILL.md`): teaches the issue lifecycle (`claim_issue` -> `update_issue` -> `ask_for_input` + `orrery_wait_for_input` -> `stop_session`). Installing via `npx @forge-orbit/orrery-integrations` also writes the canonical copy to `~/.agents/skills/orrery-workflow` and symlinks `~/.gemini/skills/orrery-workflow` to it.
+- **Shared runtime** (`scripts/credentials.mjs`, `scripts/inbox-wait.mjs`, `scripts/mcp-stdio.mjs`, `scripts/hook-runtime.mjs`): synced verbatim from the repository's `shared/` directory and verified byte-for-byte by `pnpm test`.
 
 ## Privacy
 

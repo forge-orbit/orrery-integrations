@@ -1,13 +1,16 @@
 {
   "name": "@forge-orbit/opencode-orrery",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "description": "Orrery run-lifecycle, remote MCP, and inbox wait integration for OpenCode V2 plugins.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/forge-orbit/orrery-integrations.git",
+    "url": "git+https://github.com/forge-orbit/orrery-integrations.git",
     "directory": "harnesses/opencode"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "opencode",
@@ -26,6 +29,8 @@
   },
   "files": [
     "src",
+    "!src/**/*.test.mjs",
+    "skills",
     "README.md"
   ],
   "peerDependencies": {

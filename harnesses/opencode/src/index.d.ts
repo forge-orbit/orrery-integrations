@@ -74,6 +74,15 @@ export interface OrreryWaitTool {
   ): Promise<{ content: Array<{ type: "text"; text: string }> }>;
 }
 
+export interface OrrerySkillInfo {
+  id: string;
+  name: string;
+  description?: string;
+  autoinvoke: boolean;
+  path: string;
+  content: string;
+}
+
 /** The plugin-only methods this Integration consumes from the OpenCode context. */
 export interface OrreryPluginContext {
   app?: { version?: string; [key: string]: unknown };
@@ -89,6 +98,12 @@ export interface OrreryPluginContext {
   };
   tool?: {
     transform(callback: (editor: { add(tool: OrreryWaitTool): void }) => void): Promise<unknown>;
+  };
+  skill?: {
+    transform(callback: (editor: {
+      get?(id: string): OrrerySkillInfo | undefined;
+      add(skill: OrrerySkillInfo): void;
+    }) => void): Promise<unknown>;
   };
   session?: {
     get(input: { sessionID: string }): Promise<unknown>;
@@ -123,6 +138,7 @@ export interface OrreryPluginOverrides {
   env?: Record<string, string | undefined>;
   platform?: string;
   readFile?: (path: string, encoding: "utf8") => Promise<string>;
+  skillPath?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date | string | number;
   waitOptions?: Record<string, unknown>;
@@ -134,6 +150,8 @@ export declare const SCHEMA: "orrery.run.hook.v1";
 export declare const MCP_SERVER_NAME: "orrery";
 export declare const MCP_PROTOCOL_DEFAULT: "legacy";
 export declare const MCP_PROTOCOLS: readonly ["legacy", "auto", "2026-07-28"];
+export declare const SKILL_NAME: "orrery-workflow";
+export declare const SKILL_PATH: string;
 
 /** Render an OpenCode model reference as `${providerID}/${id}`. */
 export declare function formatModel(model: OrreryModelRef | string | null | undefined): string | null;
@@ -184,6 +202,15 @@ export declare function buildEventReport(
   metadata: { parentID?: string | null; agent?: string | null; model?: string | null },
   options?: { harnessVersion?: string | null; at?: string },
 ): Record<string, unknown> | null;
+
+/** Parse a bundled SKILL.md into an OpenCode `Skill.Info`-compatible object. */
+export declare function parseSkillMarkdown(text: string, skillPath?: string): OrrerySkillInfo;
+
+/** Read and parse the bundled `orrery-workflow` skill from disk. */
+export declare function loadBundledSkill(options?: {
+  readFile?: (path: string, encoding: "utf8") => Promise<string>;
+  skillPath?: string;
+}): Promise<OrrerySkillInfo>;
 
 /** Create the host-agnostic plugin definition. */
 export declare function createOrreryPlugin(overrides?: OrreryPluginOverrides): OrreryPluginDefinition;

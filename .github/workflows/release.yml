@@ -35,13 +35,21 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const tagVersion = process.env.GITHUB_REF_NAME.replace(/^v/, "");
-            const rootVersion = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
-            const installerVersion = JSON.parse(fs.readFileSync("packages/installer/package.json", "utf8")).version;
-            if (rootVersion !== tagVersion || installerVersion !== tagVersion) {
-              console.error(`Tag v${tagVersion} does not match package versions (root=${rootVersion}, installer=${installerVersion})`);
+            const manifests = [
+              "package.json",
+              "packages/installer/package.json",
+              "harnesses/opencode/package.json",
+              "harnesses/pi/package.json",
+            ];
+            const mismatched = manifests
+              .map((path) => ({ path, version: JSON.parse(fs.readFileSync(path, "utf8")).version }))
+              .filter(({ version }) => version !== tagVersion);
+            if (mismatched.length > 0) {
+              const detail = mismatched.map(({ path, version }) => `${path}=${version}`).join(", ");
+              console.error(`Tag v${tagVersion} does not match package versions (${detail})`);
               process.exit(1);
             }
-            console.log(`Tag v${tagVersion} matches root and installer package versions.`);
+            console.log(`Tag v${tagVersion} matches all ${manifests.length} npm package versions.`);
           '
 
       - name: Run Node 22 test suite
@@ -85,13 +93,12 @@ jobs:
       - name: Stage release archives and checksums
         run: node scripts/package-release.mjs
 
-      - name: Dry-run package staging and npm tarball
+      - name: Dry-run package staging and npm tarballs
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        working-directory: packages/installer
         run: |
-          npm pack --dry-run
-          test -f bundles/gemini-cli/gemini-extension.json
-          test ! -d bundles/bundles
+          (cd packages/installer && npm pack --dry-run && test -f bundles/gemini-cli/gemini-extension.json && test ! -d bundles/bundles)
+          (cd harnesses/opencode && npm pack --dry-run)
+          (cd harnesses/pi && npm pack --dry-run)
 
       - name: Publish @forge-orbit/orrery-integrations via OIDC with provenance
         if: github.event_name == 'push' || !inputs.dry_run

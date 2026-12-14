@@ -17,6 +17,7 @@
 // diagnostic line.
 import { readFile as readFilePromise } from "node:fs/promises";
 import { posix, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CredentialError,
   expandTilde,
@@ -44,6 +45,10 @@ export const SCHEMA = HOOK_SCHEMA;
 export const MCP_SERVER_NAME = "orrery";
 export const MCP_PROTOCOL_DEFAULT = "legacy";
 export const MCP_PROTOCOLS = Object.freeze(["legacy", "auto", "2026-07-28"]);
+export const SKILL_NAME = "orrery-workflow";
+export const SKILL_PATH = fileURLToPath(
+  new URL("../skills/orrery-workflow/SKILL.md", import.meta.url),
+);
 
 /** Event types that produce a report; every other event is metadata or ignored. */
 const REPORT_EVENT_TYPES = new Set([
@@ -395,6 +400,42 @@ function deleteSessionTree(sessions, sessionID) {
   for (const id of doomed) sessions.delete(id);
 }
 
+/** Parse a bundled SKILL.md into an OpenCode `Skill.Info`-compatible object. */
+export function parseSkillMarkdown(text, skillPath = SKILL_PATH) {
+  const source = typeof text === "string" ? text : "";
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(source);
+  const fields = {};
+  if (match !== null) {
+    for (const line of match[1].split(/\r?\n/)) {
+      const separator = line.indexOf(":");
+      if (separator <= 0) continue;
+      const key = line.slice(0, separator).trim();
+      const rawValue = line.slice(separator + 1).trim();
+      fields[key] = rawValue.replace(/^["']|["']$/g, "");
+    }
+  }
+  const body = (match !== null ? source.slice(match[0].length) : source).trim();
+  const id = trimmed(fields.name) ?? SKILL_NAME;
+  const description = trimmed(fields.description);
+  return {
+    id,
+    name: id,
+    ...(description !== null ? { description } : {}),
+    autoinvoke: true,
+    path: skillPath,
+    content: body,
+  };
+}
+
+/** Read and parse the bundled `orrery-workflow` skill from disk. */
+export async function loadBundledSkill({
+  readFile = readFilePromise,
+  skillPath = SKILL_PATH,
+} = {}) {
+  const raw = await readFile(skillPath, "utf8");
+  return parseSkillMarkdown(raw, skillPath);
+}
+
 /**
  * Create the Orrery plugin definition.
  *
@@ -419,6 +460,7 @@ export function createOrreryPlugin(overrides = {}) {
   const env = overrides.env ?? process.env;
   const platform = overrides.platform ?? process.platform;
   const readFile = overrides.readFile ?? readFilePromise;
+  const skillPath = overrides.skillPath ?? SKILL_PATH;
   const fetchImpl = overrides.fetchImpl ?? fetch;
   const waitOptions = overrides.waitOptions ?? {};
   const now = overrides.now ?? (() => new Date());
@@ -630,8 +672,28 @@ export function createOrreryPlugin(overrides = {}) {
         }
       };
 
+      const registerSkill = async () => {
+        if (typeof context?.skill?.transform !== "function") return;
+        let skill;
+        try {
+          skill = await loadBundledSkill({ readFile, skillPath });
+        } catch (error) {
+          debug(`orrery skill load failed: ${error?.message ?? "unknown error"}`);
+          return;
+        }
+        try {
+          await context.skill.transform((editor) => {
+            if (typeof editor?.get === "function" && editor.get(skill.id) !== undefined) return;
+            editor.add(skill);
+          });
+        } catch (error) {
+          debug(`orrery skill registration failed: ${error?.message ?? "unknown error"}`);
+        }
+      };
+
       await registerMcp();
       await registerTool();
+      await registerSkill();
       // The subscription runs in the background: setup never waits for events.
       void consume();
 

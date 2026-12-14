@@ -2,13 +2,19 @@
 
 The Orrery In-Process Integration for [Pi](https://github.com/earendil-works/pi)
 (`@earendil-works/pi-coding-agent` 1.8+). It connects Pi sessions to Orrery with
-three things:
+four things:
 
 - lifecycle reporting for `run_started`, `run_heartbeat`, and `run_ended`;
 - Orrery's remote Streamable HTTP `/mcp` endpoint, registered with
   `exposure: "direct"` so its tools appear directly to the model;
 - a native `orrery_wait_for_input` tool with lease renewal and `signal`
-  cancellation, so waiting for a human never leaves Pi's process.
+  cancellation, so waiting for a human never leaves Pi's process; and
+- the bundled `orrery-workflow` skill (`skills/orrery-workflow/SKILL.md`,
+  declared via `pi.skills` in `package.json`), teaching issue claiming, progress
+  updates, inbox waits, and session closeout. Installing via
+  `npx @forge-orbit/orrery-integrations` also writes the canonical skill to
+  `~/.agents/skills/orrery-workflow` and symlinks
+  `~/.pi/agent/skills/orrery-workflow` to it.
 
 The package is zero-dependency ESM (`.mjs` + `.d.ts`). Pi provides the
 `@earendil-works/pi-coding-agent` and `typebox` peer dependencies; there is no
@@ -148,6 +154,8 @@ cannot hold Pi open.
 
 - `src/index.mjs` — the Pi extension entry point.
 - `src/index.d.ts` — hand-written declarations for the public helpers.
+- `skills/orrery-workflow/SKILL.md` — verbatim copy of
+  `shared/skills/orrery-workflow/SKILL.md`, registered via `pi.skills`.
 - `src/shared/` — verbatim copies of `shared/credentials.mjs`,
   `shared/inbox-wait.mjs`, and `shared/hook-runtime.mjs`, produced by
   `node scripts/sync-shared.mjs`. Edit the canonical files in `shared/`, never
