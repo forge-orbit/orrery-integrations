@@ -1218,7 +1218,7 @@ class PackagingTests(HermeticTestCase):
     def test_manifest_declares_the_tool_and_every_hook_without_requires_env(self) -> None:
         text = (HARNESS_DIR / "plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("name: orrery\n", text)
-        self.assertIn("version: 0.1.5\n", text)
+        self.assertIn("version: 0.1.6\n", text)
         self.assertIn("provides_tools:\n  - orrery_wait_for_input\n", text)
         self.assertIn("provides_hooks:\n", text)
         for name in HOOKS.HOOK_NAMES:
@@ -1234,7 +1234,7 @@ class PackagingTests(HermeticTestCase):
         with (HARNESS_DIR / "pyproject.toml").open("rb") as handle:
             manifest = tomllib.load(handle)
         self.assertEqual(manifest["project"]["name"], "orrery-hermes")
-        self.assertEqual(manifest["project"]["version"], "0.1.5")
+        self.assertEqual(manifest["project"]["version"], "0.1.6")
         self.assertEqual(manifest["project"]["requires-python"], ">=3.10")
         self.assertEqual(manifest["project"]["dependencies"], [])
         self.assertEqual(
@@ -1247,10 +1247,10 @@ class PackagingTests(HermeticTestCase):
         )
 
     def test_version_lives_in_one_python_module(self) -> None:
-        self.assertIn('__version__ = "0.1.5"', (HARNESS_DIR / "version.py").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.1.6"', (HARNESS_DIR / "version.py").read_text(encoding="utf-8"))
         for name in ("__init__.py", "setup_cli.py"):
             self.assertNotIn(
-                "0.1.5",
+                "0.1.6",
                 (HARNESS_DIR / name).read_text(encoding="utf-8"),
                 f"{name} must import version.py instead of duplicating the version",
             )
