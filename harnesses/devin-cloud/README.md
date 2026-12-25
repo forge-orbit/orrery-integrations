@@ -72,8 +72,10 @@ or executed on the session VM.
   `Authorization: Bearer ${ORRERY_TOKEN}` header. There is no `transport` field, so Devin uses
   Streamable HTTP. No stdio proxy and no local process is involved.
 - **Orrery workflow skill** (`skills/orrery-workflow/SKILL.md`): teaches a cloud session to call
-  `orrery_run_checkin` at start, heartbeat, and end; to claim an issue; to ask for human input
-  and read the answer; and to report progress on the issue.
+  `orrery_run_checkin` at start, heartbeat, and end; to orient with `list_knowledge` and save
+  tagged findings with `create_knowledge`/`update_knowledge`; to claim an issue; to report
+  progress via `update_issue` and skill-guided `report_progress` (`planSteps`); and to ask for
+  human input and read the answer.
 - **Logo** (`assets/logo.svg`): the bundled 1:1 icon.
 
 ## Security

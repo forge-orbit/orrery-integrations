@@ -373,9 +373,35 @@ test("Devin Cloud ships a secret-free remote MCP config and an Orrery workflow s
     "the skill frontmatter must stay minimal");
   assert.equal(fields.name, "orrery-workflow", "the skill name must match its directory");
   assert.ok(fields.description.length > 0);
-  for (const tool of ["orrery_run_checkin", "claim_issue", "ask_for_input", "stop_session"]) {
+  for (const tool of [
+    "orrery_run_checkin",
+    "claim_issue",
+    "report_progress",
+    "list_knowledge",
+    "create_knowledge",
+    "update_knowledge",
+    "ask_for_input",
+    "stop_session",
+  ]) {
     assert.ok(body.includes(tool), `the skill must teach ${tool}`);
   }
+  for (const contract of [
+    "planSteps",
+    "plan_steps_source = 'mcp'",
+    "stopRequestedAt",
+    "stopReason",
+    "question.authorizedFallback",
+    "responseDeadlineAt",
+    "questionDeadlineMinutes",
+    "XXXX-XXXX",
+    "/api/issues/{issueId}/work-sessions/renew",
+    "\"review\"",
+    "\"released\"",
+  ]) {
+    assert.ok(body.includes(contract), `the cloud skill must document ${contract}`);
+  }
+  assert.ok(!body.includes("question.fallback"), "the cloud skill must not reference question.fallback");
+  assert.ok(!/optional[\s\S]{0,20}`proposedFallback`/.test(body), "proposedFallback is required, not optional");
 
   const readme = readText(`${source}/README.md`);
   assert.match(readme, /Customize/, "the README must document Devin Cloud Customize setup");
@@ -707,9 +733,36 @@ test("every local Integration bundles a byte-for-byte copy of the canonical orre
     "the shared skill frontmatter must stay minimal");
   assert.equal(fields.name, SHARED_SKILL_NAME, "the skill name must match its directory");
   assert.ok(fields.description.length > 0);
-  for (const tool of ["claim_issue", "update_issue", "ask_for_input", "orrery_wait_for_input", "stop_session"]) {
+  for (const tool of [
+    "claim_issue",
+    "update_issue",
+    "report_progress",
+    "list_knowledge",
+    "create_knowledge",
+    "update_knowledge",
+    "ask_for_input",
+    "orrery_wait_for_input",
+    "stop_session",
+  ]) {
     assert.ok(body.includes(tool), `the canonical skill must teach ${tool}`);
   }
+  for (const contract of [
+    "planSteps",
+    "plan_steps_source = 'mcp'",
+    "stopRequestedAt",
+    "stopReason",
+    "question.authorizedFallback",
+    "responseDeadlineAt",
+    "questionDeadlineMinutes",
+    "XXXX-XXXX",
+    "/api/issues/{issueId}/work-sessions/renew",
+    "\"review\"",
+    "\"released\"",
+  ]) {
+    assert.ok(body.includes(contract), `the canonical skill must document ${contract}`);
+  }
+  assert.ok(!body.includes("question.fallback"), "the canonical skill must not reference question.fallback");
+  assert.ok(!/optional[\s\S]{0,20}`proposedFallback`/.test(body), "proposedFallback is required, not optional");
 
   const canonical = readFileSync(resolve(ROOT, canonicalRel));
   const localIntegrations = [

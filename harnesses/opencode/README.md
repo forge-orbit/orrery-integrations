@@ -185,8 +185,10 @@ MCP execution timeout (12 hours) comfortably covers the 20-second wait.
 
 `ctx.skill.transform()` registers the bundled `orrery-workflow` skill
 (`skills/orrery-workflow/SKILL.md`) with `autoinvoke: true` so the model knows
-the issue lifecycle (`claim_issue` → `update_issue` → `ask_for_input` +
-`orrery_wait_for_input` → `stop_session`). An existing skill with the same ID
+the issue lifecycle (`list_knowledge` → `claim_issue` → `update_issue` +
+`report_progress` with `planSteps` → `ask_for_input` + `orrery_wait_for_input` →
+`stop_session`). `planSteps` reporting is skill-guided (lifecycle event
+reporting never reads tool inputs). An existing skill with the same ID
 is preserved. Installing via `npx @forge-orbit/orrery-integrations` also writes
 the canonical skill to `~/.agents/skills/orrery-workflow` and symlinks
 `~/.config/opencode/skills/orrery-workflow`

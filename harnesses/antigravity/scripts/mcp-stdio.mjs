@@ -48,8 +48,19 @@ async function dispatch(request, signal) {
   const response = await client.forward(request, signal);
   if (request.method === "tools/list" && response?.result?.tools) {
     for (const tool of response.result.tools) {
-      if (tool.name === "ask_for_input") {
-        tool.description += " To continue this conversation when the human replies, keep calling orrery_wait_for_input with the returned question ID and your active session ID. Honor stopRequested and use stop_session if asked to stop.";
+      if (tool.name === "ask_for_input" && !String(tool.description ?? "").includes("orrery_wait_for_input")) {
+        const note =
+          "To continue this conversation when the human replies, keep calling orrery_wait_for_input with the returned question ID and your active session ID. " +
+          "Honor stopRequested and use stop_session if asked to stop.";
+        tool.description = tool.description ? `${tool.description} ${note}` : note;
+      }
+      if (tool.name === "report_progress" && !String(tool.description ?? "").includes("planSteps")) {
+        const note =
+          'Pass required issueId and summary, plus sessionId to fence delayed reports, and optional planSteps: { title: string; status: "done" | "now" | "next" }[] ' +
+          "(max 50 steps, trimmed title 1..500 chars). Send the full current plan snapshot whenever steps change " +
+          "(completed/done -> done, in_progress/now -> now, pending/next -> next); this sets plan_steps_source = 'mcp' " +
+          "and fences ACP stream updates. Check stopRequested, stopRequestedAt, and stopReason on every response and stop promptly if requested.";
+        tool.description = tool.description ? `${tool.description} ${note}` : note;
       }
     }
     if (!response.result.nextCursor) response.result.tools.push(WAIT_TOOL_SCHEMA);
