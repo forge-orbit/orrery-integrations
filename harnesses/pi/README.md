@@ -10,8 +10,10 @@ four things:
 - a native `orrery_wait_for_input` tool with lease renewal and `signal`
   cancellation, so waiting for a human never leaves Pi's process; and
 - the bundled `orrery-workflow` skill (`skills/orrery-workflow/SKILL.md`,
-  declared via `pi.skills` in `package.json`), teaching issue claiming, progress
-  updates, inbox waits, and session closeout. Installing via
+  declared via `pi.skills` in `package.json`), teaching knowledge search and
+  tagging (`list_knowledge`, `create_knowledge`, `update_knowledge`), issue
+  claiming, skill-guided `report_progress` (`planSteps`, since Pi hooks never
+  read tool inputs), inbox waits, and session closeout. Installing via
   `npx @forge-orbit/orrery-integrations` also writes the canonical skill to
   `~/.agents/skills/orrery-workflow` and symlinks
   `~/.pi/agent/skills/orrery-workflow` to it.

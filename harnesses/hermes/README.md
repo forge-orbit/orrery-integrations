@@ -121,7 +121,7 @@ When no Orrery variable is set, the Integration resolves one path by strict prec
 
 When a claimed issue needs a human decision, the agent calls `ask_for_input` and then `orrery_wait_for_input` with `issueId`, `questionId`, `runId`, and `sessionId`. The tool waits up to 20 seconds. If the run's claim is due for renewal, it renews with the original work-session ID; a replacement claim can never be kept alive by a delayed wait. Call the tool again while the question remains open.
 
-`register(ctx)` also registers the bundled `orrery-workflow` skill (`skills/orrery-workflow/SKILL.md`) via `ctx.register_skill(...)`, teaching issue claiming, progress updates, inbox waits, and clean session closeout. Installing via `npx @forge-orbit/orrery-integrations` also writes the canonical skill to `~/.agents/skills/orrery-workflow` and symlinks `~/.hermes/skills/orrery-workflow` to it.
+`register(ctx)` also registers the bundled `orrery-workflow` skill (`skills/orrery-workflow/SKILL.md`) via `ctx.register_skill(...)`, teaching knowledge search and tagging (`list_knowledge`, `create_knowledge`, `update_knowledge`), issue claiming, progress updates and skill-guided `report_progress` (`planSteps`; hooks never read tool inputs), inbox waits, and clean session closeout. Installing via `npx @forge-orbit/orrery-integrations` also writes the canonical skill to `~/.agents/skills/orrery-workflow` and symlinks `~/.hermes/skills/orrery-workflow` to it.
 
 ## Development
 

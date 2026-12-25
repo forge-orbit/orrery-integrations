@@ -632,3 +632,84 @@ test("a fresh lease is left alone, so the wait tool does not renew unnecessarily
     assert.deepEqual(calls, ["list_issue_questions", "resume_work_session", "list_issue_questions"]);
     assert.equal(result.result.structuredContent.question.answer, "done");
   });
+
+test("tools/list augments report_progress with planSteps and stop-request guidance when missing",
+  { timeout: 10_000 }, async (t) => {
+    const { baseUrl } = await startOrrery(t, (rpc) => {
+      if (rpc.method === "initialize") return { protocolVersion: "2025-06-18" };
+      if (rpc.method === "tools/list") {
+        return {
+          tools: [
+            { name: "report_progress", description: "Report session progress." },
+            { name: "ask_for_input", description: "Ask a human." },
+          ],
+        };
+      }
+      return { content: [], structuredContent: {} };
+    });
+    const { call } = await spawnBridge(t, "claude-code", {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY: credential,
+    });
+    await call("initialize");
+    const tools = (await call("tools/list")).result.tools;
+    const reportProgress = tools.find((tool) => tool.name === "report_progress");
+    assert.ok(reportProgress, "expected report_progress tool");
+    assert.match(reportProgress.description, /^Report session progress\./);
+    for (const token of [
+      "issueId",
+      "summary",
+      "sessionId",
+      "planSteps",
+      "max 50 steps",
+      "full current plan snapshot",
+      "plan_steps_source = 'mcp'",
+      "stopRequested",
+      "stopRequestedAt",
+      "stopReason",
+    ]) {
+      assert.ok(reportProgress.description.includes(token), `expected ${token} in report_progress description`);
+    }
+    const ask = tools.find((tool) => tool.name === "ask_for_input");
+    assert.ok(ask.description.includes("orrery_wait_for_input"));
+    assert.ok(tools.some((tool) => tool.name === "orrery_wait_for_input"));
+  });
+
+test("tools/list handles missing ask_for_input description and avoids duplication",
+  { timeout: 10_000 }, async (t) => {
+    const existing = "Ask a human; poll via orrery_wait_for_input.";
+    let callCount = 0;
+    const { baseUrl } = await startOrrery(t, (rpc) => {
+      if (rpc.method === "initialize") return { protocolVersion: "2025-06-18" };
+      callCount += 1;
+      if (callCount === 1) return { tools: [{ name: "ask_for_input" }] };
+      return { tools: [{ name: "ask_for_input", description: existing }] };
+    });
+    const { call } = await spawnBridge(t, "cursor", {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY: credential,
+    });
+    await call("initialize");
+    const firstAsk = (await call("tools/list")).result.tools.find((tool) => tool.name === "ask_for_input");
+    assert.ok(!firstAsk.description.includes("undefined"), "must not concatenate onto undefined");
+    assert.ok(firstAsk.description.includes("orrery_wait_for_input"));
+    const secondAsk = (await call("tools/list")).result.tools.find((tool) => tool.name === "ask_for_input");
+    assert.equal(secondAsk.description, existing);
+  });
+
+test("tools/list does not duplicate planSteps guidance when report_progress already documents it",
+  { timeout: 10_000 }, async (t) => {
+    const existing = "Report progress with planSteps snapshot.";
+    const { baseUrl } = await startOrrery(t, (rpc) => {
+      if (rpc.method === "initialize") return { protocolVersion: "2025-06-18" };
+      return { tools: [{ name: "report_progress", description: existing }] };
+    });
+    const { call } = await spawnBridge(t, "codex", {
+      ORRERY_URL: baseUrl,
+      ORRERY_API_KEY: credential,
+    });
+    await call("initialize");
+    const tools = (await call("tools/list")).result.tools;
+    const reportProgress = tools.find((tool) => tool.name === "report_progress");
+    assert.equal(reportProgress.description, existing);
+  });

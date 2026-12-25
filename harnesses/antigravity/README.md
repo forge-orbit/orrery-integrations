@@ -81,10 +81,13 @@ Requires Node.js 22 or later.
   directly instead of paying an extra lazy schema-discovery turn.
 - **Inbox replies** use `orrery_wait_for_input` to wait inside the running harness after
   `ask_for_input`. The tool checks for the answer and renews the matching lease when needed.
-- **Workflow skill** (`skills/orrery-workflow/SKILL.md`): teaches the issue lifecycle (`claim_issue`
-  -> `update_issue` -> `ask_for_input` + `orrery_wait_for_input` -> `stop_session`). Installing via
-  `npx @forge-orbit/orrery-integrations` also writes the canonical copy to
-  `~/.agents/skills/orrery-workflow` and symlinks `~/.gemini/config/skills/orrery-workflow` to it.
+- **Workflow skill** (`skills/orrery-workflow/SKILL.md`): teaches the issue lifecycle
+  (`list_knowledge` -> `claim_issue` -> `update_issue` + `report_progress` with `planSteps` ->
+  `ask_for_input` + `orrery_wait_for_input` -> `stop_session`). `planSteps` reporting is
+  skill-guided (hooks never read tool inputs) and reinforced by `scripts/mcp-stdio.mjs` on
+  `tools/list`. Installing via `npx @forge-orbit/orrery-integrations` also writes the canonical
+  copy to `~/.agents/skills/orrery-workflow` and symlinks `~/.gemini/config/skills/orrery-workflow`
+  to it.
 - **Shared runtime** (`scripts/credentials.mjs`, `scripts/inbox-wait.mjs`, `scripts/mcp-stdio.mjs`,
   `scripts/hook-runtime.mjs`): synced verbatim from the repository's `shared/` directory and
   verified byte-for-byte by `npm test`.
