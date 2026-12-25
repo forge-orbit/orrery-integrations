@@ -103,25 +103,50 @@ jobs:
       - name: Publish @forge-orbit/orrery-integrations via OIDC with provenance
         if: github.event_name == 'push' || !inputs.dry_run
         working-directory: packages/installer
-        run: npm publish --provenance --access public
+        run: |
+          pkg=$(node -p 'const p = require("./package.json"); `${p.name}@${p.version}`')
+          if npm view "$pkg" version >/dev/null 2>&1; then
+            echo "$pkg is already published on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
 
       - name: Publish @forge-orbit/opencode-orrery via OIDC with provenance
         if: github.event_name == 'push' || !inputs.dry_run
         working-directory: harnesses/opencode
-        run: npm publish --provenance --access public
+        run: |
+          pkg=$(node -p 'const p = require("./package.json"); `${p.name}@${p.version}`')
+          if npm view "$pkg" version >/dev/null 2>&1; then
+            echo "$pkg is already published on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
 
       - name: Publish @forge-orbit/pi-orrery via OIDC with provenance
         if: github.event_name == 'push' || !inputs.dry_run
         working-directory: harnesses/pi
-        run: npm publish --provenance --access public
+        run: |
+          pkg=$(node -p 'const p = require("./package.json"); `${p.name}@${p.version}`')
+          if npm view "$pkg" version >/dev/null 2>&1; then
+            echo "$pkg is already published on npm; skipping."
+          else
+            npm publish --provenance --access public
+          fi
 
       - name: Create GitHub Release with Integration archives
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/release/archives/*.tar.gz \
-            dist/release/SHA256SUMS \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/release/archives/*.tar.gz \
+              dist/release/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/release/archives/*.tar.gz \
+              dist/release/SHA256SUMS \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

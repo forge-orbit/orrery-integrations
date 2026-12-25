@@ -330,6 +330,8 @@ test("waitForInput honours stopRequested from resume and from renewal", async ()
         session: {
           id: ARGS.sessionId,
           stopRequested: true,
+          stopRequestedAt: "2026-12-25T10:00:00Z",
+          stopReason: "Switching priorities",
           leaseExpiresAt: FRESH_LEASE,
         },
       });
@@ -338,6 +340,8 @@ test("waitForInput honours stopRequested from resume and from renewal", async ()
   assert.deepEqual(resumes, ["list_issue_questions", "resume_work_session"]);
   assert.equal(result.structuredContent.question.status, "open");
   assert.equal(result.structuredContent.stopRequested, true);
+  assert.equal(result.structuredContent.stopRequestedAt, "2026-12-25T10:00:00Z");
+  assert.equal(result.structuredContent.stopReason, "Switching priorities");
 
   for (const leaseExpiresAt of [undefined, "not-a-date", DUE_LEASE]) {
     const calls = [];
@@ -347,7 +351,13 @@ test("waitForInput honours stopRequested from resume and from renewal", async ()
         calls.push({ name, args });
         if (name === "list_issue_questions") return { questions: [question("open")] };
         if (name === "resume_work_session") return activeClaim(leaseExpiresAt);
-        return { session: { stopRequested: true } };
+        return {
+          session: {
+            stopRequested: true,
+            stopRequestedAt: "2026-12-25T10:05:00Z",
+            stopReason: "Human took over",
+          },
+        };
       },
     });
     assert.deepEqual(calls.map(({ name }) => name), [
@@ -357,7 +367,22 @@ test("waitForInput honours stopRequested from resume and from renewal", async ()
     ], String(leaseExpiresAt));
     assert.deepEqual(calls[2].args, { issueId: ARGS.issueId, sessionId: ARGS.sessionId });
     assert.equal(stopped.structuredContent.stopRequested, true);
+    assert.equal(stopped.structuredContent.stopRequestedAt, "2026-12-25T10:05:00Z");
+    assert.equal(stopped.structuredContent.stopReason, "Human took over");
   }
+
+  // Omitted stop metadata stays omitted instead of adding undefined/null keys.
+  const bareStopped = await waitForInput(ARGS, {
+    callTool: async (name) => {
+      if (name === "list_issue_questions") return { questions: [question("open")] };
+      return activeClaim(FRESH_LEASE, {
+        session: { id: ARGS.sessionId, stopRequested: true, leaseExpiresAt: FRESH_LEASE },
+      });
+    },
+  });
+  assert.equal(bareStopped.structuredContent.stopRequested, true);
+  assert.equal(Object.hasOwn(bareStopped.structuredContent, "stopRequestedAt"), false);
+  assert.equal(Object.hasOwn(bareStopped.structuredContent, "stopReason"), false);
 });
 
 test("waitForInput renews only due or missing leases with the original session ID", async () => {
