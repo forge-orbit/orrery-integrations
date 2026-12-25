@@ -954,10 +954,48 @@ class WaitToolTests(HermeticTestCase):
 
         result, requests = self._wait(responder)
         self.assertTrue(result["structuredContent"]["stopRequested"])
+        self.assertNotIn("stopRequestedAt", result["structuredContent"])
+        self.assertNotIn("stopReason", result["structuredContent"])
         self.assertEqual(
             self._sequence(requests),
             ["list_issue_questions", "resume_work_session"],
         )
+
+    def test_stop_requested_forwards_timestamp_and_reason_from_resume_and_renewal(self) -> None:
+        def resume_responder(record):
+            if mcp_name(record) == "list_issue_questions":
+                return rpc_json(record, {"questions": [question("open")]})
+            payload = resume_payload(lease=None, stop=True)
+            payload["resume"]["session"]["stopRequestedAt"] = "2026-12-25T10:00:00Z"
+            payload["resume"]["session"]["stopReason"] = "Switching priorities"
+            return rpc_json(record, payload)
+
+        result, _requests = self._wait(resume_responder)
+        self.assertEqual(result["structuredContent"]["stopRequested"], True)
+        self.assertEqual(result["structuredContent"]["stopRequestedAt"], "2026-12-25T10:00:00Z")
+        self.assertEqual(result["structuredContent"]["stopReason"], "Switching priorities")
+
+        def renewal_responder(record):
+            if mcp_name(record) == "list_issue_questions":
+                return rpc_json(record, {"questions": [question("open")]})
+            if mcp_name(record) == "resume_work_session":
+                return rpc_json(record, resume_payload(lease=None, stop=False))
+            return rpc_json(
+                record,
+                {
+                    "session": {
+                        "id": "session-1",
+                        "stopRequested": True,
+                        "stopRequestedAt": "2026-12-25T10:05:00Z",
+                        "stopReason": "Human took over",
+                    }
+                },
+            )
+
+        renewed, _requests = self._wait(renewal_responder)
+        self.assertEqual(renewed["structuredContent"]["stopRequested"], True)
+        self.assertEqual(renewed["structuredContent"]["stopRequestedAt"], "2026-12-25T10:05:00Z")
+        self.assertEqual(renewed["structuredContent"]["stopReason"], "Human took over")
 
     def test_replacement_session_is_rejected_before_renewal(self) -> None:
         def responder(record):

@@ -214,17 +214,24 @@ export async function waitForInput(args, options = {}) {
   let question = await readQuestion();
   if (question.status !== "open") return toolResult({ question });
 
+  const stopResult = (session) => toolResult({
+    question,
+    stopRequested: true,
+    ...(session?.stopRequestedAt !== undefined ? { stopRequestedAt: session.stopRequestedAt } : {}),
+    ...(session?.stopReason !== undefined ? { stopReason: session.stopReason } : {}),
+  });
+
   const { resume } = await callTool("resume_work_session", { issueId, runId }, signal);
   if (resume.disposition !== "active" || resume.session?.id !== sessionId) {
     throw new OrreryMcpError("This run no longer holds the specified active claim.");
   }
-  if (resume.session.stopRequested) return toolResult({ question, stopRequested: true });
+  if (resume.session.stopRequested) return stopResult(resume.session);
 
   const leaseExpiresAt = Date.parse(resume.session.leaseExpiresAt);
   if (!Number.isFinite(leaseExpiresAt) || leaseExpiresAt - nowImpl() < renewThresholdMs) {
     // The original work-session ID fences a delayed renewal against a replacement claim.
     const { session } = await callTool("renew_claim", { issueId, sessionId }, signal);
-    if (session.stopRequested) return toolResult({ question, stopRequested: true });
+    if (session.stopRequested) return stopResult(session);
   }
 
   while (question.status === "open") {

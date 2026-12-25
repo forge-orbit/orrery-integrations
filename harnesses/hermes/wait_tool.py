@@ -276,6 +276,14 @@ def wait_for_input(
     if question.get("status") != "open":
         return tool_result({"question": question})
 
+    def stop_result(source_session: dict) -> dict:
+        payload: dict[str, object] = {"question": question, "stopRequested": True}
+        if "stopRequestedAt" in source_session:
+            payload["stopRequestedAt"] = source_session["stopRequestedAt"]
+        if "stopReason" in source_session:
+            payload["stopReason"] = source_session["stopReason"]
+        return tool_result(payload)
+
     resume_response = call_tool(
         "resume_work_session",
         {"issueId": ids["issueId"], "runId": ids["runId"]},
@@ -290,7 +298,7 @@ def wait_for_input(
     ):
         raise OrreryMcpError("This run no longer holds the specified active claim.")
     if session.get("stopRequested"):
-        return tool_result({"question": question, "stopRequested": True})
+        return stop_result(session)
 
     lease_expires_at = _lease_epoch(session.get("leaseExpiresAt"))
     if lease_expires_at is None or lease_expires_at - clock() < renew_threshold_s:
@@ -302,7 +310,7 @@ def wait_for_input(
         )
         renewed_session = renewal.get("session") if isinstance(renewal, dict) else None
         if isinstance(renewed_session, dict) and renewed_session.get("stopRequested"):
-            return tool_result({"question": question, "stopRequested": True})
+            return stop_result(renewed_session)
 
     while question.get("status") == "open":
         remaining = max_wait_s - (time.monotonic() - started)

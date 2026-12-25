@@ -134,6 +134,19 @@ async function checkBridgeInbox({ harness, bridgePath, runKeyHarness = harness, 
     const observed = await waiting;
     assert.equal(observed.question.status, "answered");
     assert.equal(observed.question.answer, "green");
+    const planSteps = [
+      { title: "Ask human for color", status: "done" },
+      { title: "Update issue body", status: "now" },
+      { title: "Close work session", status: "next" },
+    ];
+    const { session: progressed } = await call("report_progress", {
+      issueId: issue.id,
+      sessionId: session.id,
+      summary: `Installed ${label} bridge received green.`,
+      planSteps,
+    });
+    assert.deepEqual(progressed.planSteps, planSteps);
+    assert.equal(progressed.stopRequested, false);
     const body = `Installed ${label} bridge received green.`;
     await call("update_issue", { issueId: issue.id, body });
     await call("stop_session", { issueId: issue.id, sessionId: session.id, outcome: "done" });
@@ -204,9 +217,56 @@ async function checkRemoteInbox() {
   }
   assert.equal(observed?.status, "answered");
   assert.equal(observed.answer, "green");
+  const planSteps = [
+    { title: "Poll inbox reply", status: "done" },
+    { title: "Record knowledge and review handoff", status: "now" },
+    { title: "Close issue", status: "next" },
+  ];
+  const { session: progressed } = await call("report_progress", {
+    issueId: issue.id,
+    sessionId: session.id,
+    summary: "Installed Devin Cloud remote MCP received green.",
+    planSteps,
+  });
+  assert.deepEqual(progressed.planSteps, planSteps);
+  assert.equal(progressed.stopRequested, false);
+
+  const knowledgeToken = `smoke-${market}-v2`;
+  const { entry: created } = await call("create_knowledge", {
+    projectId,
+    title: `Smoke knowledge ${knowledgeToken}`,
+    body: `Verified V2 full-text search for ${knowledgeToken}.`,
+    tags: ["smoke-test", "v2-contract"],
+  });
+  assert.deepEqual(created.tags, ["smoke-test", "v2-contract"]);
+  const { entries: found } = await call("list_knowledge", {
+    projectId,
+    q: knowledgeToken,
+    tags: ["smoke-test", "v2-contract"],
+  });
+  assert.ok(found.some((row) => row.id === created.id), "list_knowledge matched FTS query and AND tags");
+  const { entry: bodyOnlyUpdate } = await call("update_knowledge", {
+    entryId: created.id,
+    body: `Updated body for ${knowledgeToken}.`,
+  });
+  assert.deepEqual(bodyOnlyUpdate.tags, ["smoke-test", "v2-contract"],
+    "omitting tags on update_knowledge must preserve existing tags");
+  const { entry: retagged } = await call("update_knowledge", {
+    entryId: created.id,
+    tags: ["smoke-test", "v2-updated"],
+  });
+  assert.deepEqual(retagged.tags, ["smoke-test", "v2-updated"]);
+
   const body = "Installed Devin Cloud remote MCP received green.";
   await call("update_issue", { issueId: issue.id, body });
-  await call("stop_session", { issueId: issue.id, sessionId: session.id, outcome: "done" });
+  await call("stop_session", { issueId: issue.id, sessionId: session.id, outcome: "review" });
+  const sentBack = await api(`/api/issues/${issue.id}/send-back`, {
+    body: "Smoke check: verify atomic send-back transitions review to todo.",
+  });
+  assert.equal(sentBack.status, "todo", "send-back from review must move atomically to todo");
+  assert.equal(sentBack.closedAt, null);
+  const { session: reclaimed } = await call("claim_issue", { issueId: issue.id, runId });
+  await call("stop_session", { issueId: issue.id, sessionId: reclaimed.id, outcome: "done" });
   await call("orrery_run_checkin", { event: "run_ended", runKey: null, runId });
   const { issue: final } = await call("get_issue", { issueId: issue.id });
   assert.equal(final.status, "done");
