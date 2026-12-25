@@ -1,6 +1,6 @@
 {
   "name": "@forge-orbit/opencode-orrery",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "description": "Orrery run-lifecycle, remote MCP, and inbox wait integration for OpenCode V2 plugins.",
   "license": "MIT",

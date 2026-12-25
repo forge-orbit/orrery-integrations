@@ -1,3 +1,3 @@
 """Single source of the package version used by the plugin and CLI."""
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
